@@ -162,9 +162,9 @@ Scaffolded in the API, outside the live engine in this release (their producers 
 
 | Detector | Planned producer | Status |
 |---|---|---|
-| `tf_topology` | `ros_monitor.tf_monitor` subscriber on `/tf` and `/tf_static` | implemented + unit-tested; engine wiring restored when producer ships |
-| `clock_skew` | `system_monitor.clock_skew_collector` (system clock + `/clock` topic sampling) | implemented + unit-tested; engine wiring restored when producer ships |
-| `process_signals` | `system_monitor.process_collector` (psutil per-pid walk) | implemented + unit-tested; engine wiring restored when producer ships. In observer mode this stays off permanently. |
+| `tf_topology` | `ros_monitor.tf_monitor` subscriber on `/tf` and `/tf_static` | implemented + unit-tested; outside the live engine in this release |
+| `clock_skew` | `system_monitor.clock_skew_collector` (system clock + `/clock` topic sampling) | implemented + unit-tested; outside the live engine in this release |
+| `process_signals` | `system_monitor.process_collector` (psutil per-pid walk) | implemented + unit-tested; outside the live engine in this release. In observer mode this stays off permanently. |
 
 You can confirm what's actually wired today by running
 `robot-blackbox start --foreground` and watching the
