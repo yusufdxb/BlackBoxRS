@@ -47,7 +47,7 @@ docker run --rm --network host \
     -lc 'source /opt/ros/humble/setup.bash && cd /opt/blackboxrs && python3 -m pytest tests/integration/test_ros_live.py -q'
 ```
 
-## What this image does NOT do
+## Image scope
 
 - No multi-distro support.  Iron / Jazzy are not in here because
   the repo does not live-verify them.

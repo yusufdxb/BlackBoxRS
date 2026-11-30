@@ -30,7 +30,7 @@ The `robot-blackbox` CLI is now on your PATH. Confirm:
 robot-blackbox --help
 ```
 
-`rclpy` is **not** pulled from PyPI. It must come from the system ROS 2
+`rclpy` is not pulled from PyPI. It must come from the system ROS 2
 install you sourced above. If `python3 -c "import rclpy"` fails, fix
 your ROS 2 sourcing before continuing.
 
@@ -158,7 +158,7 @@ Live in v0.4.0.dev0:
 | `qos_mismatch` | rclpy `get_publishers_info_by_topic` | yes |
 | `threshold` (cpu / mem) | local psutil | only when system-monitor is enabled; describes the observer host. Disabled by default in observer mode. |
 
-Scaffolded but **not wired into the live engine** (their producers
+Scaffolded, with live-engine wiring following the producers (their producers
 haven't shipped yet):
 
 | Detector | Planned producer | Status |
@@ -181,7 +181,7 @@ host."
 
 ## DDS reachability
 
-If `ros2 topic list` from your laptop does **not** show the robot's
+If `ros2 topic list` from your laptop does not show the robot's
 topics, BlackBoxRS will still start but will produce empty bundles.
 Common fixes:
 
@@ -201,7 +201,7 @@ same traffic.
 
 ---
 
-## What this guide does *not* cover
+## Scope of this guide
 
 - Multi-robot capture (run one observer per robot for now).
 - Capturing a rosbag2 from the observer in lockstep with the incident

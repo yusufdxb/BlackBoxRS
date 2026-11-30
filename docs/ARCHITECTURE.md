@@ -342,7 +342,7 @@ diagrams suggesting so.
     file lifecycle, anomaly engine subscribe-before-publish ordering,
     and anomaly-triggered recorder lifecycle events flushed to disk via
     the full daemon path;
-  - CLI subprocess smoke test (`test_cli_subprocess.py`): `python -m
+  - CLI subprocess integration check (`test_cli_subprocess.py`): `python -m
     blackboxrs start --foreground` writes an identity pidfile, flushes
     real events to disk, and exits cleanly on SIGTERM;
   - Live ROS 2 integration (`test_ros_live.py`): boots a real `rclpy`

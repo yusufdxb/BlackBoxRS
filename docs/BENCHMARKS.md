@@ -18,10 +18,10 @@ python scripts/benchmark.py --json-output out.json
 python scripts/benchmark.py --help              # all knobs
 ```
 
-The script measures three things in isolation, it does **not** give
-you end-to-end numbers under a live ROS 2 graph:
+The script measures three things in isolation. It gives component numbers,
+and end-to-end numbers under a live ROS 2 graph are outside its scope:
 
-| Benchmark   | What it measures                                            | What it does NOT measure |
+| Benchmark   | What it measures                                            | Outside its scope |
 |-------------|-------------------------------------------------------------|--------------------------|
 | `event_bus` | Single-producer / single-consumer publish throughput + drop rate on the bounded in-process queue | DDS / rclpy delivery, multi-consumer fan-out |
 | `writer`    | `RotatingJsonlWriter.write()` per-call latency and sustained events/sec | fsync under disk contention, large-payload tail |
@@ -40,11 +40,11 @@ CI enforces a conservative performance floor using:
 - `scripts/benchmark_baseline.json`
 - `scripts/benchmark_thresholds.json`
 
-The checked-in thresholds are deliberately loose tripwires for GitHub's
+The checked-in thresholds are loose tripwires for GitHub's
 shared runners, not promises about any particular robot host. The
 workstation numbers below are still the reference narrative.
 
-## What this benchmark deliberately does NOT claim
+## Limitations
 
 - **No end-to-end ROS 2 latency.**  `rclpy` is out of scope; the
   recorded overhead is for the in-process event bus and writer only.

@@ -1,12 +1,12 @@
 # BlackBoxRS
 
-**Incident intelligence for ROS 2 robots.** When something breaks in the field, you get a bundle you can read, not a log you have to excavate.
+**Incident intelligence for ROS 2 robots, validated on recorded GO2 bags.** When a failure fires, you get a bundle you can read, not a log you have to excavate.
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![ROS 2 Humble (verified)](https://img.shields.io/badge/ROS%202-Humble%20(verified)-brightgreen)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
 
-When a ROS 2 robot misbehaves in the field, the honest answer to "what just happened?" is usually an afternoon of SSH, `journalctl`, and Slack archaeology. BlackBoxRS turns that afternoon into a paragraph.
+When a ROS 2 robot misbehaves in the field, the answer to "what just happened?" is usually an afternoon of SSH, `journalctl`, and manual log digging. BlackBoxRS turns that afternoon into a paragraph.
 
 It runs a lightweight daemon that watches the ROS 2 graph, host, and (optionally) an off-board observer. When a failure fires, one command builds a reproducible **incident bundle**: a timeline, the raw evidence, config and version signatures, a likely-cause narrative grounded in that evidence, and a preflight rule you can adopt so the same failure blocks the next launch instead of recurring on a different robot two weeks later.
 
@@ -42,9 +42,9 @@ You read `report.md`. The likely cause is named with a confidence score, and eve
 
 ## It runs on real GO2 data
 
-The offline replay path has been run against a genuine `rosbag2` recording from a physical Unitree GO2 (not simulation): `/utlidar/robot_pose`, `/utlidar/imu`, `/utlidar/cloud`, `/gnss`, `/multiplestate`, about 94k messages over a 330-second session. Played untouched, it replays clean end to end (zero anomalies), which is the point: the detectors aren't inventing failures. Inject a `/utlidar/robot_pose` dropout into an otherwise-real window and the real `DeadTopicDetector` finds it from bag timing alone.
+The offline replay path has been run against a genuine `rosbag2` recording from a physical Unitree GO2 (not simulation): `/utlidar/robot_pose`, `/utlidar/imu`, `/utlidar/cloud`, `/gnss`, `/multiplestate`, about 94k messages over a 330-second recording. Played untouched, it replays clean end to end (zero anomalies), so the detectors do not invent failures. Inject a `/utlidar/robot_pose` dropout into an otherwise-real window and the real `DeadTopicDetector` finds it from bag timing alone.
 
-One honest boundary: BlackBoxRS has **not** run in a closed control loop on a live robot. The loop it closes here is record-then-replay, off to the side of the robot's own stack. A live onboard capture during a real field failure is the one thing still owed (see [What's next](#whats-next)).
+The path validated here is record-then-replay, running beside the robot's own stack on recorded GO2 data. See [Validation](#validation) for the evidence by component and [Limitations](#limitations) for scope.
 
 Reproduce it against your own recording (the source bag is ~680&nbsp;MB and is not checked in):
 
@@ -165,7 +165,7 @@ robot-blackbox incident show examples/incidents/inc_demo_tf_break/
 
 ---
 
-## What works today
+## Features
 
 - **Capture.** ROS 2 topic introspection and host telemetry feed seven anomaly detectors (`threshold`, `frequency`, `dead_topic`, `qos_mismatch`, `tf_topology`, `clock_skew`, `process_signals`), all with hysteresis (`min_consecutive_samples`, default 2) so a single noisy sample can't trip a false alarm. JSONL logging with size and age rotation; optional anomaly-triggered `rosbag2` recording. Measured FPR/TPR per detector is published in `docs/DETECTOR_CHARACTERISTICS.md`.
 - **Incident bundles.** `IncidentBuilder` slices the JSONL log into a typed bundle: events, triggers, signatures, timeline, fingerprint, report.
@@ -177,15 +177,23 @@ robot-blackbox incident show examples/incidents/inc_demo_tf_break/
 - **Observer mode, end to end.** `tests/integration/test_observer_live.py` boots a real rclpy publisher and asserts an observer-role daemon fires `anomaly.dead_topic` over DDS within 5s of the publisher going quiet, inside the Docker Humble CI job.
 - **Offline bag replay.** `robot-blackbox replay-bag` replays a recorded `.mcap` or `.db3` through the real detectors, entirely offline, with a virtual clock pinned to bag time. It reads `.db3` split files (the chunks `ros2 bag record` produces on a long session) by merging every file `metadata.yaml` lists, not just the first one, a bug that had been silently dropping ~9% of messages.
 - **CLI.** `robot-blackbox incident build / show / list / attach`, `preflight`, `prevention adopt --from-incident / list`, `replay-bag`.
-- **547 tests pass**, plus 2 gated skips on hosted runners (one rclpy-gated, one gated on a local real-hardware bag not present in CI). CI runs lint + unit + integration on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector-FPR smoke run, and a live ROS 2 Humble Docker job on every commit to `main`.
+- **547 tests pass**, plus 2 gated skips on hosted runners (one rclpy-gated, one gated on a local real-hardware bag not present in CI). CI runs lint + unit + integration on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector-FPR integration check, and a live ROS 2 Humble Docker job on every commit to `main`.
 
-## What's next
+## Validation
 
-- **Live onboard capture.** The committed real-hardware evidence is offline replay of a real GO2 bag. A bundle captured live, on the robot, during an actual field failure is the single largest remaining gap and the next thing to land.
-- **Cross-incident clustering.** `cluster_id` is already reserved on `FailureFingerprint`; targeted for v0.5.
+| Component | Evidence | Environment |
+|---|---|---|
+| Offline bag replay and `DeadTopicDetector` | Clean replay of a real GO2 `rosbag2` recording (about 94k messages, 330 s, zero anomalies); injected `/utlidar/robot_pose` dropout detected at 3.0 s; bundle in `examples/incidents/inc_real_hw_bag_pose_dropout/` | Recorded GO2 bag, replayed offline |
+| Observer mode | `tests/integration/test_observer_live.py` fires `anomaly.dead_topic` over DDS within 5 s of the publisher going quiet | Docker ROS 2 Humble CI job |
+| Seven detectors | FPR/TPR per detector in `docs/DETECTOR_CHARACTERISTICS.md` | Deterministic synthetic event stream |
+| Event bus, writer, pipeline throughput | `docs/BENCHMARKS.md`, plus a benchmark regression gate | x86_64 workstation and GitHub-hosted CI |
+| Test suite | 547 tests pass, plus 2 gated skips | CI on Python 3.10 / 3.11 / 3.12 |
+
+## Roadmap
+
+- **Live onboard capture.** Build an incident bundle on the robot during a field failure, extending the recorded-bag evidence above.
+- **Cross-incident clustering.** `cluster_id` is reserved on `FailureFingerprint`; targeted for v0.5.
 - **`incident pack` / `unpack`** for portable tarballs.
-
-Deliberately out of scope for now: a web dashboard and multi-host capture. Single-host first, and the bundle is the artifact. The bundle format is forward-compatible when multi-host arrives.
 
 ---
 
@@ -292,6 +300,14 @@ graph TD
 ```
 
 See `docs/ARCHITECTURE.md` for the full system design.
+
+---
+
+## Limitations
+
+- Capture is single-host: one daemon (or one observer) describes one host per bundle. The bundle format is forward-compatible with multi-host capture. A web dashboard is out of scope.
+- Real-robot evidence is offline replay of a recorded GO2 bag, running beside the robot's own stack. Detector FPR and TPR are measured on a synthetic stream (see `docs/DETECTOR_CHARACTERISTICS.md`).
+- Likely-cause weights are hand-calibrated (`blackboxrs/incident/cause.py:8-18`). Confidence below 0.5 carries an explicit caveat in the report.
 
 ---
 
