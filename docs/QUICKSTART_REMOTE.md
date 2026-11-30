@@ -158,7 +158,7 @@ Live in v0.4.0.dev0:
 | `qos_mismatch` | rclpy `get_publishers_info_by_topic` | yes |
 | `threshold` (cpu / mem) | local psutil | only when system-monitor is enabled; describes the observer host. Disabled by default in observer mode. |
 
-Scaffolded, with live-engine wiring to follow when their producers ship:
+Scaffolded in the API, outside the live engine in this release (their producers ship separately):
 
 | Detector | Planned producer | Status |
 |---|---|---|

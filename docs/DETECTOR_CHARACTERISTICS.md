@@ -6,7 +6,8 @@ v0.4.1, measured on a deterministic synthetic event stream. The numbers
 below are a floor on FPR and a ceiling on TPR for that stream. Real
 telemetry adds NTP step events, container PID-namespace quirks, DDS jitter,
 and other structured noise; see Limitations below. Calibration against a
-recorded GO2 capture is on the project README's Roadmap.
+real-robot event stream comes with the live onboard capture item on the
+project README's Roadmap.
 
 ## How to reproduce
 

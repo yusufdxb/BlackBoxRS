@@ -1,6 +1,6 @@
 # BlackBoxRS
 
-**Incident intelligence for ROS 2 robots, validated on recorded GO2 bags.** When a failure fires, you get a bundle you can read, not a log you have to excavate.
+**Incident intelligence for ROS 2 robots, validated by offline replay of a recorded GO2 bag.** When a failure fires, you get a bundle you can read, not a log you have to excavate.
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![ROS 2 Humble (verified)](https://img.shields.io/badge/ROS%202-Humble%20(verified)-brightgreen)
@@ -44,7 +44,7 @@ You read `report.md`. The likely cause is named with a confidence score, and eve
 
 The offline replay path has been run against a genuine `rosbag2` recording from a physical Unitree GO2 (not simulation): `/utlidar/robot_pose`, `/utlidar/imu`, `/utlidar/cloud`, `/gnss`, `/multiplestate`, about 94k messages over a 330-second recording. Played untouched, it replays clean end to end (zero anomalies), so the detectors do not invent failures. Inject a `/utlidar/robot_pose` dropout into an otherwise-real window and the real `DeadTopicDetector` finds it from bag timing alone.
 
-The path validated here is record-then-replay, running beside the robot's own stack on recorded GO2 data. See [Validation](#validation) for the evidence by component and [Limitations](#limitations) for scope.
+The path validated here is record-then-replay on recorded GO2 data, run off to the side of the robot's stack rather than inside its control loop. See [Validation](#validation) for the evidence by component and [Limitations](#limitations) for scope.
 
 Reproduce it against your own recording (the source bag is ~680&nbsp;MB and is not checked in):
 
@@ -172,10 +172,10 @@ robot-blackbox incident show examples/incidents/inc_demo_tf_break/
 - **Grounded reports.** Every claim in `report.md` resolves to a file in the bundle (`events.jsonl#Ln`, `triggers.json#<id>`). No orphan assertions.
 - **Deterministic signatures.** sha256 over ROS distro, RMW, an env subset, attached files, and OS / Python / driver state. Same inputs, same hash.
 - **Failure fingerprinting (v1).** A stable id from detector classes, subsystems, signature fields, and topic-set topology. Seed two bundles identically and they collide; perturb any input and the id moves.
-- **Likely-cause ranking.** Detector-class weight plus a severity bonus. Confidence below 0.5 carries an explicit caveat; at or above 0.7 the cause is promoted to the summary. Weights are hand-calibrated (`blackboxrs/incident/cause.py:8-18`).
+- **Likely-cause ranking.** Detector-class weight plus a severity bonus. Confidence below 0.5 carries an explicit caveat; at or above 0.7 the cause is promoted to the summary. Weights are hand-calibrated (`blackboxrs/incident/cause.py:76-84`).
 - **Prevention.** `PreventionRule` + `PreflightCheck` YAML I/O and a `PreflightRunner` with 0/1/2 exit codes (pass / block / warn). All seven check kinds are real: `topic_present`, `qos_match`, `node_running` are live rclpy graph queries; `env_var`, `param_value`, `resource_threshold`, `custom_python` run against `os.environ`, the ROS 2 parameter API, `psutil`, and a user-supplied import path. Unknown kinds raise at load time, never silently skip.
 - **Observer mode, end to end.** `tests/integration/test_observer_live.py` boots a real rclpy publisher and asserts an observer-role daemon fires `anomaly.dead_topic` over DDS within 5s of the publisher going quiet, inside the Docker Humble CI job.
-- **Offline bag replay.** `robot-blackbox replay-bag` replays a recorded `.mcap` or `.db3` through the real detectors, entirely offline, with a virtual clock pinned to bag time. It reads `.db3` split files (the chunks `ros2 bag record` produces on a long session) by merging every file `metadata.yaml` lists, not just the first one, a bug that had been silently dropping ~9% of messages.
+- **Offline bag replay.** `robot-blackbox replay-bag` replays a recorded `.mcap` or `.db3` through the real detectors, entirely offline, with a virtual clock pinned to bag time. It reads `.db3` split files (the chunks `ros2 bag record` produces on a long recording) by merging every file `metadata.yaml` lists, not just the first one, a bug that had been silently dropping ~9% of messages.
 - **CLI.** `robot-blackbox incident build / show / list / attach`, `preflight`, `prevention adopt --from-incident / list`, `replay-bag`.
 - **547 tests pass**, plus 2 gated skips on hosted runners (one rclpy-gated, one gated on a local real-hardware bag not present in CI). CI runs lint + unit + integration on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector-FPR integration check, and a live ROS 2 Humble Docker job on every commit to `main`.
 
@@ -184,7 +184,7 @@ robot-blackbox incident show examples/incidents/inc_demo_tf_break/
 | Component | Evidence | Environment |
 |---|---|---|
 | Offline bag replay and `DeadTopicDetector` | Clean replay of a real GO2 `rosbag2` recording (about 94k messages, 330 s, zero anomalies); injected `/utlidar/robot_pose` dropout detected at 3.0 s; bundle in `examples/incidents/inc_real_hw_bag_pose_dropout/` | Recorded GO2 bag, replayed offline |
-| Observer mode | `tests/integration/test_observer_live.py` fires `anomaly.dead_topic` over DDS within 5 s of the publisher going quiet | Docker ROS 2 Humble CI job |
+| Observer mode | `tests/integration/test_observer_live.py` fires `anomaly.dead_topic` over DDS within the test's 8 s deadline, with a 1.5 s dead-topic timeout | Docker ROS 2 Humble CI job |
 | Seven detectors | FPR/TPR per detector in `docs/DETECTOR_CHARACTERISTICS.md` | Deterministic synthetic event stream |
 | Event bus, writer, pipeline throughput | `docs/BENCHMARKS.md`, plus a benchmark regression gate | x86_64 workstation and GitHub-hosted CI |
 | Test suite | 547 tests pass, plus 2 gated skips | CI on Python 3.10 / 3.11 / 3.12 |
@@ -306,8 +306,8 @@ See `docs/ARCHITECTURE.md` for the full system design.
 ## Limitations
 
 - Capture is single-host: one daemon (or one observer) describes one host per bundle. The bundle format is forward-compatible with multi-host capture. A web dashboard is out of scope.
-- Real-robot evidence is offline replay of a recorded GO2 bag, running beside the robot's own stack. Detector FPR and TPR are measured on a synthetic stream (see `docs/DETECTOR_CHARACTERISTICS.md`).
-- Likely-cause weights are hand-calibrated (`blackboxrs/incident/cause.py:8-18`). Confidence below 0.5 carries an explicit caveat in the report.
+- Real-robot evidence is offline replay of a recorded GO2 bag, run off to the side of the robot's stack rather than inside its control loop. Detector FPR and TPR are measured on a synthetic stream (see `docs/DETECTOR_CHARACTERISTICS.md`).
+- Likely-cause weights are hand-calibrated (`blackboxrs/incident/cause.py:76-84`). Confidence below 0.5 carries an explicit caveat in the report.
 
 ---
 
