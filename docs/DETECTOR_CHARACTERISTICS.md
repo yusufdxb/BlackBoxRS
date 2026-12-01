@@ -7,7 +7,7 @@ below are a floor on FPR and a ceiling on TPR for that stream. Real
 telemetry adds NTP step events, container PID-namespace quirks, DDS jitter,
 and other structured noise; see Limitations below. Calibration against a
 real-robot event stream comes with the live onboard capture item on the
-project README's Roadmap.
+Roadmap in [DEVELOPMENT.md](DEVELOPMENT.md#roadmap).
 
 ## How to reproduce
 
@@ -75,8 +75,8 @@ the following needs real telemetry:
 
 ## Future work
 
-1. **Real-robot bundle.** Capture a GO2 event stream (see README
-   Roadmap), then this harness should be
+1. **Real-robot bundle.** Capture a GO2 event stream (see the
+   Roadmap in [DEVELOPMENT.md](DEVELOPMENT.md#roadmap)), then this harness should be
    re-pointed at the captured event stream and the numbers re-computed.
 2. **Real-time `dead_topic` measurement.** Either run the harness with a
    monkey-patched clock that advances per sample, or split out a
