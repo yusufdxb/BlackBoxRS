@@ -4,9 +4,7 @@
 ![ROS 2 Humble (verified)](https://img.shields.io/badge/ROS%202-Humble%20(verified)-brightgreen)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
 
-An incident recorder for ROS 2 robots. A lightweight daemon watches the ROS 2 graph and host; when a failure fires, one command builds a bundle you can read: timeline, raw evidence, a likely-cause narrative and, when one can be derived, a preflight rule you can adopt so the same failure blocks the next launch.
-
-## Headline result
+A lightweight daemon watches a ROS 2 robot's graph and host; when a failure fires, it builds a bundle you can read: timeline, raw evidence, a likely-cause narrative and, when one can be derived, a preflight rule you can adopt so the same failure blocks the next launch.
 
 **Turns a robot failure into a full incident report with one command: an incident recorder for ROS 2 that packages a reproducible evidence bundle.**
 
@@ -17,7 +15,7 @@ Validated on a real GO2 recording, about 94k messages over 330 s, replayed offli
 - Captures ROS 2 topic and host telemetry and runs seven anomaly detectors, with hysteresis against single noisy samples.
 - Builds an incident bundle in which every claim in `report.md` links to the evidence file behind it.
 - Fingerprints failures, ranks likely causes and attaches a confidence score.
-- Turns an incident into a preflight rule that blocks the next launch when the precursor reappears.
+- Derives a preflight rule from an incident when one can be derived; once adopted, it blocks the next launch if the precursor reappears.
 - Runs onboard or as an observer from a laptop over DDS, and replays recorded bags offline.
 
 ## Results
@@ -28,7 +26,7 @@ Validated on a real GO2 recording, about 94k messages over 330 s, replayed offli
 | Recording length (s) | 330 |
 | Anomalies on the clean recording | 0 |
 | Injected `/utlidar/robot_pose` dropout, configured dead-topic timeout (s) | 3.0 |
-| Tests passing in CI | 547 (2 gated skips) |
+| Tests passing, local run | 530 (3 skipped) |
 
 ## Quick start
 
@@ -113,7 +111,7 @@ The full system design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Observer mode | Dead topic fires over DDS within 8 s deadline | Docker ROS 2 Humble CI |
 | Seven detectors | FPR/TPR per detector | Synthetic event stream |
 | Throughput | Event bus, writer, pipeline benchmarks | Workstation and hosted CI |
-| Test suite | 547 pass, 2 gated skips | CI, Python 3.10 to 3.12 |
+| Test suite | 530 pass, 3 skipped | Local run, Python 3.10 |
 
 ## Limitations
 
