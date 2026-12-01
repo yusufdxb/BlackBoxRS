@@ -4,6 +4,8 @@ How BlackBoxRS works, how to run it in each mode, and where it is going. System 
 
 ## Overview
 
+Incident intelligence for ROS 2 robots, validated by offline replay of a recorded GO2 bag.
+
 When a ROS 2 robot misbehaves in the field, the answer to "what just happened?" is usually an afternoon of SSH, `journalctl`, and manual log digging. BlackBoxRS turns that afternoon into a paragraph.
 
 It runs a lightweight daemon that watches the ROS 2 graph, host, and (optionally) an off-board observer. When a failure fires, one command builds a reproducible **incident bundle**: a timeline, the raw evidence, config and version signatures, a likely-cause narrative grounded in that evidence, and a preflight rule you can adopt so the same failure blocks the next launch instead of recurring on a different robot two weeks later.
@@ -79,7 +81,7 @@ YAML
 robot-blackbox start --foreground &
 # ... drive the robot, watch a failure ...
 robot-blackbox incident build --since 5m
-robot-blackbox incident show ~/.blackboxrs/incidents/inc_*
+robot-blackbox incident show "$(ls -d ~/.blackboxrs/incidents/inc_* | tail -1)"
 ```
 
 The bundle's `report.md` names both sides:

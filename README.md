@@ -4,7 +4,7 @@
 ![ROS 2 Humble (verified)](https://img.shields.io/badge/ROS%202-Humble%20(verified)-brightgreen)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
 
-An incident recorder for ROS 2 robots. A lightweight daemon watches the ROS 2 graph and host; when a failure fires, one command builds a bundle you can read: timeline, raw evidence, a likely-cause narrative and a preflight rule that blocks the same failure on the next launch.
+An incident recorder for ROS 2 robots. A lightweight daemon watches the ROS 2 graph and host; when a failure fires, one command builds a bundle you can read: timeline, raw evidence, a likely-cause narrative and, when one can be derived, a preflight rule you can adopt so the same failure blocks the next launch.
 
 ## Headline result
 
@@ -24,9 +24,10 @@ Validated on a real GO2 recording, about 94k messages over 330 s, replayed offli
 
 | Measure | Value |
 |---|---|
-| Recorded GO2 messages replayed | about 94k over 330 s |
+| Recorded GO2 messages replayed | about 94k |
+| Recording length (s) | 330 |
 | Anomalies on the clean recording | 0 |
-| Injected `/utlidar/robot_pose` dropout reported at | 3.0 s |
+| Injected `/utlidar/robot_pose` dropout, configured dead-topic timeout (s) | 3.0 |
 | Tests passing in CI | 547 (2 gated skips) |
 
 ## Quick start
@@ -38,11 +39,13 @@ cd BlackBoxRS
 source .venv/bin/activate
 
 robot-blackbox init                    # 1. initialise
-robot-blackbox start --foreground &    # 2. run the daemon
-robot-blackbox incident build --since 5m                                    # 3. build a bundle
-robot-blackbox incident show ~/.blackboxrs/incidents/inc_*                  # 4. read the report
-robot-blackbox prevention adopt --from-incident ~/.blackboxrs/incidents/inc_*  # 5. adopt a rule
-robot-blackbox preflight               # 6. next launch: the rule fires first
+robot-blackbox start --foreground &    # 2. run the daemon (-f shows live output)
+                                       # 3. ... your robot runs, anomalies fire and get logged ...
+robot-blackbox incident build --since 5m                    # 4. build a bundle
+BUNDLE=$(ls -d ~/.blackboxrs/incidents/inc_* | tail -1)    # newest bundle
+robot-blackbox incident show "$BUNDLE"                      # 5. read the report
+robot-blackbox prevention adopt --from-incident "$BUNDLE"   # 6. adopt a rule
+robot-blackbox preflight               # 7. next launch: the rule fires first
 ```
 
 Observer mode (capture from a laptop) and the offline replay command are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [docs/RESULTS.md](docs/RESULTS.md).

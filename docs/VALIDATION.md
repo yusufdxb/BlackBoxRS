@@ -13,7 +13,7 @@ Evidence for each component, with the environment it was observed in. Replay res
 ## Tests and CI
 
 - **547 tests pass**, plus 2 gated skips on hosted runners (one rclpy-gated, one gated on a local real-hardware bag not present in CI). CI runs lint + unit + integration on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector-FPR integration check, and a live ROS 2 Humble Docker job on every commit to `main`.
-- **Observer mode, end to end.** `tests/integration/test_observer_live.py` boots a real rclpy publisher and asserts an observer-role daemon fires `anomaly.dead_topic` over DDS within 5s of the publisher going quiet, inside the Docker Humble CI job.
+- **Observer mode, end to end.** `tests/integration/test_observer_live.py` boots a real rclpy publisher and asserts an observer-role daemon fires `anomaly.dead_topic` over DDS within an 8 s deadline after the publisher goes quiet (the 5 s in the original wording was the publish phase; the test's deadline is 8.0 s), inside the Docker Humble CI job.
 
 ## Limitations
 

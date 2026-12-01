@@ -6,7 +6,7 @@ Evidence from the recorded GO2 bag, and the committed example bundles. Component
 
 The offline replay path has been run against a genuine `rosbag2` recording from a physical Unitree GO2 (not simulation): `/utlidar/robot_pose`, `/utlidar/imu`, `/utlidar/cloud`, `/gnss`, `/multiplestate`, about 94k messages over a 330-second recording. Played untouched, it replays clean end to end (zero anomalies), so the detectors do not invent failures. Inject a `/utlidar/robot_pose` dropout into an otherwise-real window and the real `DeadTopicDetector` finds it from bag timing alone.
 
-The path validated here is record-then-replay on recorded GO2 data, run off to the side of the robot's stack rather than inside its control loop. See [VALIDATION.md](VALIDATION.md) for the evidence by component and the Limitations section of the README for scope.
+The path validated here is record-then-replay on recorded GO2 data, run off to the side of the robot's stack rather than inside its control loop. See [VALIDATION.md](VALIDATION.md) for the evidence by component and [README limitations](../README.md#limitations) for scope.
 
 Reproduce it against your own recording (the source bag is ~680&nbsp;MB and is not checked in):
 
