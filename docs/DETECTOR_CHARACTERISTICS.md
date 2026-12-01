@@ -3,11 +3,11 @@
 This document reports the false-positive rate (FPR) and true-positive rate
 (TPR) of each of the seven anomaly detectors that ship with BlackBoxRS
 v0.4.1, measured on a deterministic synthetic event stream. The numbers
-below are a **floor** on FPR and a **ceiling** on TPR: real telemetry has
-NTP step events, container PID-namespace quirks, DDS jitter, and other
-sources of structured noise that the synthetic stream does not reproduce.
-Calibration against a real-robot capture is owed and tracked in the
-project README's "What is planned" section.
+below are a floor on FPR and a ceiling on TPR for that stream. Real
+telemetry adds NTP step events, container PID-namespace quirks, DDS jitter,
+and other structured noise; see Limitations below. Calibration against a
+real-robot event stream comes with the live onboard capture item on the
+project README's Roadmap.
 
 ## How to reproduce
 
@@ -51,10 +51,10 @@ no event ever exceeds the 5s silence threshold. This detector requires a
 real-time measurement and is exercised live in
 `tests/integration/test_ros_live.py` (Docker Humble CI job).
 
-## What this measurement deliberately does NOT claim
+## Limitations
 
-The synthetic stream does not reproduce, and these numbers are not a
-substitute for measuring against:
+The numbers above describe the deterministic synthetic stream. Measuring
+the following needs real telemetry:
 
 - **Real DDS jitter.** Burst-arrival of late frames, lossy multicast, and
   RMW retransmits all change the per-sample frequency distribution.
@@ -75,8 +75,8 @@ substitute for measuring against:
 
 ## Future work
 
-1. **Real-robot bundle.** A captured CaresLab GO2 session is owed (see
-   README "What is planned"). Once it exists, this harness should be
+1. **Real-robot bundle.** Capture a GO2 event stream (see README
+   Roadmap), then this harness should be
    re-pointed at the captured event stream and the numbers re-computed.
 2. **Real-time `dead_topic` measurement.** Either run the harness with a
    monkey-patched clock that advances per sample, or split out a

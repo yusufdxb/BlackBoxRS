@@ -30,7 +30,7 @@ The `robot-blackbox` CLI is now on your PATH. Confirm:
 robot-blackbox --help
 ```
 
-`rclpy` is **not** pulled from PyPI. It must come from the system ROS 2
+`rclpy` is not pulled from PyPI. It must come from the system ROS 2
 install you sourced above. If `python3 -c "import rclpy"` fails, fix
 your ROS 2 sourcing before continuing.
 
@@ -158,14 +158,13 @@ Live in v0.4.0.dev0:
 | `qos_mismatch` | rclpy `get_publishers_info_by_topic` | yes |
 | `threshold` (cpu / mem) | local psutil | only when system-monitor is enabled; describes the observer host. Disabled by default in observer mode. |
 
-Scaffolded but **not wired into the live engine** (their producers
-haven't shipped yet):
+Scaffolded in the API, outside the live engine in this release (their producers ship separately):
 
 | Detector | Planned producer | Status |
 |---|---|---|
-| `tf_topology` | `ros_monitor.tf_monitor` subscriber on `/tf` and `/tf_static` | implemented + unit-tested; engine wiring restored when producer ships |
-| `clock_skew` | `system_monitor.clock_skew_collector` (system clock + `/clock` topic sampling) | implemented + unit-tested; engine wiring restored when producer ships |
-| `process_signals` | `system_monitor.process_collector` (psutil per-pid walk) | implemented + unit-tested; engine wiring restored when producer ships. In observer mode this stays off permanently. |
+| `tf_topology` | `ros_monitor.tf_monitor` subscriber on `/tf` and `/tf_static` | implemented + unit-tested; outside the live engine in this release |
+| `clock_skew` | `system_monitor.clock_skew_collector` (system clock + `/clock` topic sampling) | implemented + unit-tested; outside the live engine in this release |
+| `process_signals` | `system_monitor.process_collector` (psutil per-pid walk) | implemented + unit-tested; outside the live engine in this release. In observer mode this stays off permanently. |
 
 You can confirm what's actually wired today by running
 `robot-blackbox start --foreground` and watching the
@@ -181,7 +180,7 @@ host."
 
 ## DDS reachability
 
-If `ros2 topic list` from your laptop does **not** show the robot's
+If `ros2 topic list` from your laptop does not show the robot's
 topics, BlackBoxRS will still start but will produce empty bundles.
 Common fixes:
 
@@ -201,7 +200,7 @@ same traffic.
 
 ---
 
-## What this guide does *not* cover
+## Scope of this guide
 
 - Multi-robot capture (run one observer per robot for now).
 - Capturing a rosbag2 from the observer in lockstep with the incident
