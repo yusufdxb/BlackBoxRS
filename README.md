@@ -1,201 +1,33 @@
 # BlackBoxRS
 
-**Incident intelligence for ROS 2 robots, validated by offline replay of a recorded GO2 bag.** When a failure fires, you get a bundle you can read, not a log you have to excavate.
-
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![ROS 2 Humble (verified)](https://img.shields.io/badge/ROS%202-Humble%20(verified)-brightgreen)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
 
-When a ROS 2 robot misbehaves in the field, the answer to "what just happened?" is usually an afternoon of SSH, `journalctl`, and manual log digging. BlackBoxRS turns that afternoon into a paragraph.
+An incident recorder for ROS 2 robots. A lightweight daemon watches the ROS 2 graph and host; when a failure fires, one command builds a bundle you can read: timeline, raw evidence, a likely-cause narrative and a preflight rule that blocks the same failure on the next launch.
 
-It runs a lightweight daemon that watches the ROS 2 graph, host, and (optionally) an off-board observer. When a failure fires, one command builds a reproducible **incident bundle**: a timeline, the raw evidence, config and version signatures, a likely-cause narrative grounded in that evidence, and a preflight rule you can adopt so the same failure blocks the next launch instead of recurring on a different robot two weeks later.
+## Headline result
 
-The bundle is the artifact. Everything else is plumbing.
+**Turns a robot failure into a full incident report with one command: an incident recorder for ROS 2 that packages a reproducible evidence bundle.**
 
----
+Validated on a real GO2 recording, about 94k messages over 330 s, replayed offline: zero anomalies raised on the clean recording, and an injected /utlidar/robot_pose dropout reported at the configured 3.0 s dead-topic timeout.
 
-## The problem, concretely
+## What it does
 
-A ROS 2 robot fails on a field test. Today that costs you:
+- Captures ROS 2 topic and host telemetry and runs seven anomaly detectors, with hysteresis against single noisy samples.
+- Builds an incident bundle in which every claim in `report.md` links to the evidence file behind it.
+- Fingerprints failures, ranks likely causes and attaches a confidence score.
+- Turns an incident into a preflight rule that blocks the next launch when the precursor reappears.
+- Runs onboard or as an observer from a laptop over DDS, and replays recorded bags offline.
 
-1. Engineer SSHs in, runs `ros2 topic list`, scrolls `journalctl`, greps. Twenty to ninety minutes per incident.
-2. Log fragments get pasted into Slack; three engineers reconstruct the timeline from memory.
-3. The "fix" is a one-line config change with no record of *why*.
-4. The same failure recurs on a different robot two weeks later, and nobody connects the two.
+## Results
 
-With BlackBoxRS the daemon is already running, so the failure is already captured:
-
-```
-robot-blackbox incident build --since 5m
-# -> ~/.blackboxrs/incidents/inc_2026-05-07T14-22-00_a3f2/
-#    ├── report.md
-#    ├── incident.json
-#    ├── timeline.json
-#    ├── fingerprint.json
-#    ├── signatures/{config.json, versions.json}
-#    └── evidence/{events.jsonl, triggers.json, snapshots.json}
-```
-
-You read `report.md`. The likely cause is named with a confidence score, and every claim in it links straight to the evidence file that backs it (`events.jsonl#L11`, `triggers.json#trg_df6aa081`). One command converts the incident into a `PreventionRule`, and `robot-blackbox preflight` fires that rule before the next launch.
-
----
-
-## It runs on real GO2 data
-
-The offline replay path has been run against a genuine `rosbag2` recording from a physical Unitree GO2 (not simulation): `/utlidar/robot_pose`, `/utlidar/imu`, `/utlidar/cloud`, `/gnss`, `/multiplestate`, about 94k messages over a 330-second recording. Played untouched, it replays clean end to end (zero anomalies), so the detectors do not invent failures. Inject a `/utlidar/robot_pose` dropout into an otherwise-real window and the real `DeadTopicDetector` finds it from bag timing alone.
-
-The path validated here is record-then-replay on recorded GO2 data, run off to the side of the robot's stack rather than inside its control loop. See [Validation](#validation) for the evidence by component and [Limitations](#limitations) for scope.
-
-Reproduce it against your own recording (the source bag is ~680&nbsp;MB and is not checked in):
-
-```
-robot-blackbox replay-bag <path-to-your-rosbag2-dir> \
-  --drop-topic /utlidar/robot_pose --drop-after 60 --timeout 3.0
-```
-
-The committed example trims that same recording to a 20-second window so the checked-in artifact stays small:
-
-```
-$ python scripts/generate_real_hw_bag_incident.py --bag /path/to/extended_5min
-Dead topic detected: /utlidar/robot_pose silent for 3.0s
-Real-hw-bag bundle: examples/incidents/inc_real_hw_bag_pose_dropout
-  events=5439 topics=['/gnss', '/multiplestate', '/utlidar/cloud', '/utlidar/imu', '/utlidar/robot_pose']
-  anomaly: /utlidar/robot_pose silent 3.0s @ 2026-04-06T18:13:48.490684+00:00
-```
-
-The incident report it generated:
-
-![Real GO2 hardware-bag incident report](docs/assets/real_go2_bag_incident_report.png)
-
-Full bundle: `examples/incidents/inc_real_hw_bag_pose_dropout/`. Its sim-bag sibling (`inc_real_bag_odom_dropout/`) runs through the exact same code path.
-
----
-
-## Where it runs
-
-BlackBoxRS does not need to live on the robot.
-
-| Mode | Where it runs | When to use |
-|---|---|---|
-| **Onboard** (default) | Same host as the ROS 2 graph (Jetson, NUC, on-robot workstation). | You have shell access and want host metrics (CPU, memory, per-process CPU/RSS) in the bundle. |
-| **Observer** | Any workstation that can `ros2 topic list` against the robot over DDS. No SSH, no per-robot install. | You're debugging from a laptop, the robot's compute is locked down, or a whole team needs to capture bundles without each person installing a daemon on the robot. |
-
-Observer mode is one config flag:
-
-```yaml
-# ~/.blackboxrs/config.yaml
-runtime:
-  role: observer
-  observed_host: go2-edu-01     # free-form label, ends up in every bundle
-```
-
-The DDS-bound detectors keep working because they watch the robot's published graph. Host thresholds (CPU, memory) would describe the observer laptop rather than the robot, so the system-monitor pipeline that feeds them auto-disables, and `process_signals` disables with it. Every bundle records both `observer_host` and `observed_host`, so the report names the two sides instead of quietly conflating them.
-
-All seven detectors ship live: `threshold`, `frequency`, `dead_topic`, `qos_mismatch`, `tf_topology`, `clock_skew`, and `process_signals`. See `docs/QUICKSTART_REMOTE.md` for the five-minute walkthrough from `pip install` to a first remote-captured bundle.
-
----
-
-## The loop
-
-```mermaid
-graph LR
-    O[observe] --> E[explain]
-    E --> R[replay]
-    R --> P[prevent]
-
-    O --> Od["daemon captures events,<br/>anomalies, host telemetry"]
-    E --> Ed["incident builder produces a<br/>bundle: timeline + fingerprint"]
-    R --> Rd["bundle is portable;<br/>another engineer<br/>re-renders the report"]
-    P --> Pd["preflight rule blocks the<br/>next launch when the<br/>precursor reappears"]
-```
-
-`observe` was the v0.3 wedge. `explain -> replay -> prevent` is what turns a recorder into a tool.
-
----
-
-## A sample bundle
-
-`examples/incidents/inc_demo_tf_break/` is a synthetic-but-realistic TF-break incident, committed to the repo and generated by real code. The top of its `report.md`:
-
-```
-# Incident `inc_2026-05-07T14-22-00_04ca9c43`
-
-- **Severity**: error
-- **Window**: 2026-05-07 14:22:00.000Z -> 2026-05-07 14:22:15.000Z
-- **Session**: `demo_tf_break`
-- **Host**: `dev-workstation`
-
-## Summary
-
-Topic /tf_static stopped emitting messages.
-
-## Timeline
-
-| t                          | subsystem | kind    | summary                        | conf. | evidence                  |
-|----------------------------|-----------|---------|--------------------------------|-------|---------------------------|
-| 2026-05-07 14:22:00.000Z   | ros       | raw     | frequency on /tf_static: 1.0Hz | 1.00  | events.jsonl#L1           |
-| ...                        | ...       | ...     | ...                            | ...   | ...                       |
-| 2026-05-07 14:22:08.000Z   | anomaly   | trigger | dead_topic on /tf_static       | 1.00  | triggers.json#trg_df6aa081 |
-
-## Likely causes
-
-1. **Topic /tf_static stopped emitting messages.** _(confidence 1.00)_
-   - evidence: `events.jsonl#L11`, `triggers.json#trg_df6aa081`
-
-## Fingerprint
-
-- id: `fpr_68463b41f2ab8910`
-- detectors: `DeadTopicDetector`
-- subsystems: `anomaly`
-
-## Recommended preflight rule
-
-check: topic_present
-params:
-  topic: '/tf_static'
-  min_publishers: 1
-severity_on_fail: block
-```
-
-Read the whole thing without running anything:
-
-```bash
-robot-blackbox incident show examples/incidents/inc_demo_tf_break/
-```
-
----
-
-## Features
-
-- **Capture.** ROS 2 topic introspection and host telemetry feed seven anomaly detectors (`threshold`, `frequency`, `dead_topic`, `qos_mismatch`, `tf_topology`, `clock_skew`, `process_signals`), all with hysteresis (`min_consecutive_samples`, default 2) so a single noisy sample can't trip a false alarm. JSONL logging with size and age rotation; optional anomaly-triggered `rosbag2` recording. Measured FPR/TPR per detector is published in `docs/DETECTOR_CHARACTERISTICS.md`.
-- **Incident bundles.** `IncidentBuilder` slices the JSONL log into a typed bundle: events, triggers, signatures, timeline, fingerprint, report.
-- **Grounded reports.** Every claim in `report.md` resolves to a file in the bundle (`events.jsonl#Ln`, `triggers.json#<id>`). No orphan assertions.
-- **Deterministic signatures.** sha256 over ROS distro, RMW, an env subset, attached files, and OS / Python / driver state. Same inputs, same hash.
-- **Failure fingerprinting (v1).** A stable id from detector classes, subsystems, signature fields, and topic-set topology. Seed two bundles identically and they collide; perturb any input and the id moves.
-- **Likely-cause ranking.** Detector-class weight plus a severity bonus. Confidence below 0.5 carries an explicit caveat; at or above 0.7 the cause is promoted to the summary. Weights are hand-calibrated (`blackboxrs/incident/cause.py:76-84`).
-- **Prevention.** `PreventionRule` + `PreflightCheck` YAML I/O and a `PreflightRunner` with 0/1/2 exit codes (pass / block / warn). All seven check kinds are real: `topic_present`, `qos_match`, `node_running` are live rclpy graph queries; `env_var`, `param_value`, `resource_threshold`, `custom_python` run against `os.environ`, the ROS 2 parameter API, `psutil`, and a user-supplied import path. Unknown kinds raise at load time, never silently skip.
-- **Observer mode, end to end.** `tests/integration/test_observer_live.py` boots a real rclpy publisher and asserts an observer-role daemon fires `anomaly.dead_topic` over DDS within 5s of the publisher going quiet, inside the Docker Humble CI job.
-- **Offline bag replay.** `robot-blackbox replay-bag` replays a recorded `.mcap` or `.db3` through the real detectors, entirely offline, with a virtual clock pinned to bag time. It reads `.db3` split files (the chunks `ros2 bag record` produces on a long recording) by merging every file `metadata.yaml` lists, not just the first one, a bug that had been silently dropping ~9% of messages.
-- **CLI.** `robot-blackbox incident build / show / list / attach`, `preflight`, `prevention adopt --from-incident / list`, `replay-bag`.
-- **547 tests pass**, plus 2 gated skips on hosted runners (one rclpy-gated, one gated on a local real-hardware bag not present in CI). CI runs lint + unit + integration on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector-FPR integration check, and a live ROS 2 Humble Docker job on every commit to `main`.
-
-## Validation
-
-| Component | Evidence | Environment |
-|---|---|---|
-| Offline bag replay and `DeadTopicDetector` | Clean replay of a real GO2 `rosbag2` recording (about 94k messages, 330 s, zero anomalies); injected `/utlidar/robot_pose` dropout detected at 3.0 s; bundle in `examples/incidents/inc_real_hw_bag_pose_dropout/` | Recorded GO2 bag, replayed offline |
-| Observer mode | `tests/integration/test_observer_live.py` fires `anomaly.dead_topic` over DDS within the test's 8 s deadline, with a 1.5 s dead-topic timeout | Docker ROS 2 Humble CI job |
-| Seven detectors | FPR/TPR per detector in `docs/DETECTOR_CHARACTERISTICS.md` | Deterministic synthetic event stream |
-| Event bus, writer, pipeline throughput | `docs/BENCHMARKS.md`, plus a benchmark regression gate | x86_64 workstation and GitHub-hosted CI |
-| Test suite | 547 tests pass, plus 2 gated skips | CI on Python 3.10 / 3.11 / 3.12 |
-
-## Roadmap
-
-- **Live onboard capture.** Build an incident bundle on the robot during a field failure, extending the recorded-bag evidence above.
-- **Cross-incident clustering.** `cluster_id` is reserved on `FailureFingerprint`; targeted for v0.5.
-- **`incident pack` / `unpack`** for portable tarballs.
-
----
+| Measure | Value |
+|---|---|
+| Recorded GO2 messages replayed | about 94k over 330 s |
+| Anomalies on the clean recording | 0 |
+| Injected `/utlidar/robot_pose` dropout reported at | 3.0 s |
+| Tests passing in CI | 547 (2 gated skips) |
 
 ## Quick start
 
@@ -206,45 +38,14 @@ cd BlackBoxRS
 source .venv/bin/activate
 
 robot-blackbox init                    # 1. initialise
-robot-blackbox start --foreground &    # 2. run the daemon (-f shows live output)
-                                       # 3. ... your robot runs, anomalies fire and get logged ...
-robot-blackbox incident build --since 5m                                    # 4. build a bundle
-robot-blackbox incident show ~/.blackboxrs/incidents/inc_*                  # 5. read the report
-robot-blackbox prevention adopt --from-incident ~/.blackboxrs/incidents/inc_*  # 6. adopt a rule
-robot-blackbox preflight               # 7. next launch: the rule fires first
+robot-blackbox start --foreground &    # 2. run the daemon
+robot-blackbox incident build --since 5m                                    # 3. build a bundle
+robot-blackbox incident show ~/.blackboxrs/incidents/inc_*                  # 4. read the report
+robot-blackbox prevention adopt --from-incident ~/.blackboxrs/incidents/inc_*  # 5. adopt a rule
+robot-blackbox preflight               # 6. next launch: the rule fires first
 ```
 
-### Observer mode (from a laptop)
-
-The steps above run the daemon on the robot. To capture incidents from a workstation that already sees the robot's topics over DDS:
-
-```bash
-# Robot on the same DDS domain (ROS_DOMAIN_ID and RMW_IMPLEMENTATION match).
-ros2 topic list                        # must return the robot's topics
-
-robot-blackbox init
-cat > ~/.blackboxrs/config.yaml <<'YAML'
-runtime:
-  role: observer
-  observed_host: go2-edu-01
-YAML
-
-robot-blackbox start --foreground &
-# ... drive the robot, watch a failure ...
-robot-blackbox incident build --since 5m
-robot-blackbox incident show ~/.blackboxrs/incidents/inc_*
-```
-
-The bundle's `report.md` names both sides:
-
-```
-- **Observer**: `my-laptop`
-- **Observed**: `go2-edu-01`
-```
-
-Host-bound collectors skip themselves automatically, because per-process CPU/RSS and host thresholds would describe the observer laptop rather than the robot. See `docs/QUICKSTART_REMOTE.md` for DDS setup, troubleshooting, and what each detector measures in observer mode.
-
----
+Observer mode (capture from a laptop) and the offline replay command are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [docs/RESULTS.md](docs/RESULTS.md).
 
 ## Architecture
 
@@ -299,22 +100,34 @@ graph TD
     IncidentDir --> Rules
 ```
 
-See `docs/ARCHITECTURE.md` for the full system design.
+The full system design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
----
+## Validation
+
+| Component | Evidence | Environment |
+|---|---|---|
+| Offline bag replay, dead-topic detector | Clean replay; injected dropout found at 3.0 s | Recorded GO2 bag, replayed offline |
+| Observer mode | Dead topic fires over DDS within 8 s deadline | Docker ROS 2 Humble CI |
+| Seven detectors | FPR/TPR per detector | Synthetic event stream |
+| Throughput | Event bus, writer, pipeline benchmarks | Workstation and hosted CI |
+| Test suite | 547 pass, 2 gated skips | CI, Python 3.10 to 3.12 |
 
 ## Limitations
 
-- Capture is single-host: one daemon (or one observer) describes one host per bundle. The bundle format is forward-compatible with multi-host capture. A web dashboard is out of scope.
-- Real-robot evidence is offline replay of a recorded GO2 bag, run off to the side of the robot's stack rather than inside its control loop. Detector FPR and TPR are measured on a synthetic stream (see `docs/DETECTOR_CHARACTERISTICS.md`).
-- Likely-cause weights are hand-calibrated (`blackboxrs/incident/cause.py:76-84`). Confidence below 0.5 carries an explicit caveat in the report.
+- Capture is single-host: one daemon or one observer describes one host per bundle.
+- Real-robot evidence is offline replay of a recorded GO2 bag, run off to the side of the robot's stack rather than inside its control loop.
+- Detector FPR and TPR are measured on a synthetic stream.
+- Likely-cause weights are hand-calibrated; confidence below 0.5 carries a caveat in the report.
 
----
+## Documentation
 
-## License
+- [docs/RESULTS.md](docs/RESULTS.md): the GO2 bag replay with its incident report screenshot, the committed example bundles and the problem statement.
+- [docs/VALIDATION.md](docs/VALIDATION.md): evidence per component, test and CI details, full limitations.
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): run modes, features, observer quick start, the loop, roadmap.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system design.
+- [docs/QUICKSTART_REMOTE.md](docs/QUICKSTART_REMOTE.md): remote observer walkthrough.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): throughput benchmarks.
+- [docs/DETECTOR_CHARACTERISTICS.md](docs/DETECTOR_CHARACTERISTICS.md): per-detector FPR and TPR.
+- [docs/design/orphan_detector_producers.md](docs/design/orphan_detector_producers.md): design note.
 
-MIT. See `LICENSE`.
-
-## Author
-
-Yusuf Guenena ([yusufdxb](https://github.com/yusufdxb)).
+MIT license, see [LICENSE](LICENSE). Maintainer: Yusuf Guenena ([yusufdxb](https://github.com/yusufdxb)).
