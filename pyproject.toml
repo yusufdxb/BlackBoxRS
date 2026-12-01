@@ -48,7 +48,10 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-cov",
-    "ruff",
+    # Pinned to the last ruff release before the last green main run
+    # (2026-07-14). Newer ruff enables more rules by default and fails
+    # lint on unchanged code; bump deliberately with its fixes.
+    "ruff==0.15.21",
 ]
 prometheus = [
     "prometheus_client>=0.17",
