@@ -437,6 +437,8 @@ public:
            << "\"durable\":" << metrics.durable << ','
            << "\"dropped\":" << metrics.dropped << ','
            << "\"dropped_bytes\":" << metrics.dropped_bytes << ','
+           << "\"critical_dropped\":"
+           << critical_dropped_.load(std::memory_order_acquire) << ','
            << "\"queue_depth\":" << event_ring_->size() << ','
            << "\"queue_capacity\":" << event_ring_->capacity() << ','
            << "\"queue_peak\":" << metrics.peak_queue_depth << ','
@@ -899,6 +901,16 @@ private:
     }
     topic_shed_tiers_.resize(static_cast<std::size_t>(max_topics_) + 1U, kDefaultShedTier);
     shed_watermarks_ = make_shed_watermarks(event_ring_->data_capacity(), high_watermark_ratio_);
+    payload_watermarks_ = make_shed_watermarks(payload_block_count_, high_watermark_ratio_);
+    if (arena_->blocks_for(max_payload_bytes_) >
+      payload_watermarks_[static_cast<std::size_t>(kDefaultShedTier)])
+    {
+      RCLCPP_WARN(
+        node_.get_logger(),
+        "capture.max_payload_bytes does not fit below the shedding watermark of the payload "
+        "buffer: the largest messages are recorded only on tier 0 topics. Raise "
+        "buffer.payload_block_count to capture them on every topic.");
+    }
     active_incident_segments_.reserve(retention_max_segments_);
 
     SegmentWriterOptions writer_options{};
@@ -1958,9 +1970,14 @@ private:
     const uint8_t tier = topic_id < topic_shed_tiers_.size() ?
       topic_shed_tiers_[topic_id] :
       kDefaultShedTier;
-    if (should_shed(shed_watermarks_, tier, depth)) {
+    // An oversized payload is refused by the arena below, whatever the pressure.
+    if (should_shed(shed_watermarks_, tier, depth) ||
+      (size <= max_payload_bytes_ && should_shed_payload(
+        payload_watermarks_, tier, arena_->used_blocks(),
+        arena_->blocks_for(static_cast<std::size_t>(size)))))
+    {
       metrics_->record_drop(topic_id, DropReason::kLowPriorityShed, size, now, sequence);
-      set_pressure_state(kShedding);
+      note_pressure_unlocked(now);
       return;
     }
 
@@ -1976,6 +1993,12 @@ private:
         DropReason::kPayloadOversized :
         DropReason::kPayloadExhausted;
       metrics_->record_drop(topic_id, reason, size, now, sequence);
+      if (reason == DropReason::kPayloadExhausted) {
+        note_pressure_unlocked(now);
+      }
+      if (tier == kCriticalShedTier) {
+        note_critical_drop_unlocked(topic_id, TriggerCode::kPayloadExhausted, now);
+      }
       return;
     }
 
@@ -1997,15 +2020,65 @@ private:
     if (!event_ring_->try_push(event, AdmissionClass::kData)) {
       (void)arena_->release(payload);
       metrics_->record_drop(topic_id, DropReason::kRingFull, size, now, sequence);
-      set_pressure_state(kShedding);
+      note_pressure_unlocked(now);
+      if (tier == kCriticalShedTier) {
+        note_critical_drop_unlocked(topic_id, TriggerCode::kQueueOverflow, now);
+      }
       return;
     }
     metrics_->record_admitted(topic_id, size);
     metrics_->observe_queue_depth(event_ring_->size(), event_ring_->capacity());
-    if (event_ring_->size() >= shed_watermarks_[static_cast<std::size_t>(kDefaultShedTier)]) {
+    if (event_ring_->size() >= shed_watermarks_[static_cast<std::size_t>(kDefaultShedTier)] ||
+      arena_->used_blocks() >= payload_watermarks_[static_cast<std::size_t>(kDefaultShedTier)])
+    {
+      last_pressure_ns_ = now;
       set_pressure_state(kHighWatermark);
     }
     writer_cv_.notify_one();
+  }
+
+  // Called with the producer guard held.
+  void note_pressure_unlocked(uint64_t now) noexcept
+  {
+    last_pressure_ns_ = now;
+    pressure_since_tick_ = true;
+    set_pressure_state(kShedding);
+  }
+
+  // The ingest path only counts; trigger_tick turns the count into an alert.
+  void note_critical_drop_unlocked(uint32_t topic_id, TriggerCode code, uint64_t now) noexcept
+  {
+    last_pressure_ns_ = now;
+    set_pressure_state(kShedding);
+    if (critical_dropped_.fetch_add(1U, std::memory_order_acq_rel) == critical_reported_) {
+      critical_first_ns_ = now;
+      critical_topic_id_ = topic_id;
+      critical_code_ = code;
+    }
+  }
+
+  void emit_critical_drop_unlocked(uint64_t now)
+  {
+    const uint64_t dropped = critical_dropped_.load(std::memory_order_acquire);
+    if (dropped == critical_reported_) {
+      return;
+    }
+    // One alert per pressure episode; the count in the status keeps rising.
+    if (!critical_alert_active_) {
+      critical_alert_active_ = true;
+      const std::string topic = topic_name_for_id(critical_topic_id_);
+      std::ostringstream payload;
+      payload << "{\"code\":" << static_cast<uint16_t>(critical_code_)
+              << ",\"severity\":" << static_cast<uint16_t>(Severity::kCritical)
+              << ",\"first_seen_ns\":" << critical_first_ns_
+              << ",\"confirmed_ns\":" << now << ",\"value\":" << dropped
+              << ",\"threshold\":0,\"topic\":\"" << json_escape(topic) << "\"}";
+      const std::string status = status_json();
+      RCLCPP_ERROR(node_.get_logger(), "HEALTH_STATUS %s", status.c_str());
+      enqueue_trigger_unlocked(
+        "trigger", critical_topic_id_, EventFlag::kTriggerEvent, payload.str(), now);
+    }
+    critical_reported_ = dropped;
   }
 
   void trigger_tick()
@@ -2023,6 +2096,7 @@ private:
 
     std::array<TriggerEvent, 32> trigger_events{};
     const uint64_t now = monotonic_now_ns();
+    emit_critical_drop_unlocked(now);
     emit_missing_configured_triggers_unlocked(now);
     const std::size_t count =
       triggers_->evaluate(now, trigger_events.data(), trigger_events.size());
@@ -2045,10 +2119,18 @@ private:
     const std::size_t high_mark = static_cast<std::size_t>(
       std::ceil(high_watermark_ratio_ * static_cast<double>(event_ring_->data_capacity())));
     TriggerEvent queue_trigger{};
-    const float queue_ratio = event_ring_->capacity() == 0U ?
+    const std::size_t used_blocks = arena_->used_blocks();
+    const float depth_ratio = event_ring_->capacity() == 0U ?
       0.0F :
       static_cast<float>(depth) /
       static_cast<float>(event_ring_->capacity());
+    float queue_ratio = std::max(
+      depth_ratio, static_cast<float>(used_blocks) / static_cast<float>(payload_block_count_));
+    if (pressure_since_tick_) {
+      // A large message is shed before usage reaches the watermark itself.
+      queue_ratio = std::max(queue_ratio, static_cast<float>(high_watermark_ratio_));
+      pressure_since_tick_ = false;
+    }
     if (triggers_->evaluate_threshold(
         TriggerCode::kQueueHighWatermark, Severity::kWarning, 0U, now, queue_ratio,
         static_cast<float>(high_watermark_ratio_),
@@ -2065,7 +2147,16 @@ private:
         "trigger", 0U, EventFlag::kTriggerEvent, payload.str(),
         queue_trigger.confirmed_ns);
     }
-    if (depth < high_mark / 2U && !writer_faulted_.load(std::memory_order_acquire)) {
+    // Hold the pressure state for one status period, or a short burst of loss
+    // could begin and end between two status messages and never be seen.
+    const uint64_t hold_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(status_period_).count());
+    if (depth < high_mark / 2U &&
+      used_blocks < payload_watermarks_[static_cast<std::size_t>(kDefaultShedTier)] / 2U &&
+      (last_pressure_ns_ == 0U || now - last_pressure_ns_ > hold_ns) &&
+      !writer_faulted_.load(std::memory_order_acquire))
+    {
+      critical_alert_active_ = false;
       set_pressure_state(kNormal);
     }
   }
@@ -3042,6 +3133,17 @@ private:
   uint32_t payload_block_count_{16384};
   uint64_t configured_memory_budget_bytes_{134217728ULL};
   double high_watermark_ratio_{0.8};
+  ShedWatermarks payload_watermarks_{};
+  // Producer-guard state for pressure and tier 0 loss. Only the total is read
+  // by other threads.
+  uint64_t last_pressure_ns_{0U};
+  bool pressure_since_tick_{false};
+  std::atomic<uint64_t> critical_dropped_{0U};
+  uint64_t critical_reported_{0U};
+  uint64_t critical_first_ns_{0U};
+  uint32_t critical_topic_id_{0U};
+  TriggerCode critical_code_{TriggerCode::kQueueOverflow};
+  bool critical_alert_active_{false};
   std::filesystem::path output_directory_;
   uint64_t segment_max_bytes_{268435456};
   uint64_t segment_max_events_{1000000};

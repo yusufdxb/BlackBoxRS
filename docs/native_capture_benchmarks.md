@@ -6,6 +6,13 @@ measured results below are backed by retained artifacts in
 `docs/benchmarks/native_capture/`. Every other section of this document
 describes tooling, not results.
 
+**All results on this page were measured before payload-aware shedding was added
+to the recorder (December 2026), so they do not describe the current recorder
+source.** The change adds a few integer comparisons per message. Its cost has not
+been measured: the workstation was shared and too busy for a fair comparison
+when the change was made. Repeat the matrix below before quoting these numbers
+for the current code.
+
 ## Measured results (first retained run)
 
 Single run per scenario, 30 s each, recorded 2026-08-09. These are a first
@@ -204,7 +211,7 @@ behavior, reasoned drops, ingest latency, or startup and shutdown timings. In
 particular, it never claims durability equivalence: native fsync semantics and
 rosbag2 close/finalization are different contracts.
 
-#### Retained 5x comparison
+#### Retained 5x comparison (measured before payload-aware shedding)
 
 The retained `native-rosbag2-5x` run used Fast DDS, 10 best-effort topics at an
 aggregate 5,000 messages per second, 256-byte payloads, and 30 seconds per

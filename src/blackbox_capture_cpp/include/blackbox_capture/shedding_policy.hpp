@@ -30,9 +30,11 @@ namespace blackbox_capture
 
 // Graduated shedding. A topic carries one priority tier: 0 is the most
 // important and is never shed by policy, and each higher tier is shed earlier.
-// Tier 0 traffic survives to the ring-full boundary, where it is dropped as
-// kRingFull rather than kLowPriorityShed, so robot control and state evidence
-// is the last thing lost under backpressure.
+// Two resources can run out: event descriptors (many messages) and payload
+// blocks (large messages). Both use the same watermarks, so the space above
+// the tier 1 watermark is a reserve only tier 0 and control events can use.
+// Tier 0 is dropped only when a resource is completely full, as kRingFull or
+// kPayloadExhausted, and every such drop raises an alert.
 constexpr uint8_t kShedTierCount = 4U;
 constexpr uint8_t kCriticalShedTier = 0U;
 constexpr uint8_t kDefaultShedTier = kShedTierCount - 1U;
@@ -85,6 +87,24 @@ inline bool should_shed(
     static_cast<std::size_t>(tier) :
     static_cast<std::size_t>(kDefaultShedTier);
   return depth >= watermarks[index];
+}
+
+/// True when admitting a message would take payload blocks past the watermark
+/// of its tier. The message's own size counts, because one large payload can
+/// jump over the whole reserve.
+inline bool should_shed_payload(
+  const ShedWatermarks & watermarks,
+  uint8_t tier,
+  std::size_t used_blocks,
+  std::size_t required_blocks) noexcept
+{
+  if (tier == kCriticalShedTier) {
+    return false;
+  }
+  const std::size_t index = tier < kShedTierCount ?
+    static_cast<std::size_t>(tier) :
+    static_cast<std::size_t>(kDefaultShedTier);
+  return used_blocks + required_blocks > watermarks[index];
 }
 
 }  // namespace blackbox_capture

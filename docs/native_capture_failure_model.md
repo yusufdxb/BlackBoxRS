@@ -49,6 +49,8 @@ per-reason ledgers remain authoritative if the reserve itself is exhausted.
 | Writer delay or blocked writer | Callback stays non-blocking, queue utilization rises, shedding walks the priority tiers from least to most important, then reject-newest is counted | Complete until the first accounted drop, degraded afterward |
 | `ENOSPC`, `EIO`, or short write | Writer latches storage fault, closes admission, increments storage errors, attributes the remaining backlog to storage loss, and does not spin a crash loop | Incomplete after the last durable watermark |
 | Payload larger than configured maximum | Reject before arena copy, consume a global sequence, count events and bytes by topic and reason | Explicit single-event gap |
+| Large messages fill the payload arena | Shed tier 3, then 2, then 1 on payload blocks as well as queue depth; the blocks above the tier 1 watermark stay reserved for tier 0 and control events; state is `SHEDDING` | Accounted loss on lower tiers |
+| Tier 0 message lost to a full buffer or its size | Count it in `critical_dropped`, set `SHEDDING`, raise one critical trigger and `HEALTH_STATUS` line per episode; the Python supervisor emits `capture.native_critical_topic_loss` | Incomplete for a critical topic |
 | Descriptor or payload arena full | Reject newest data, preserve writer-owned oldest event, record count, bytes, sequence range, and time range | Explicit bounded gap |
 | Control reserve full | Increment the sideband control-admission ledger even if a `DROP_EVENT` cannot enter the chronology | Degraded; sideband metadata is authoritative |
 | Topic registry or string arena full | Do not create an untracked subscription; report registry exhaustion | Topic coverage incomplete |

@@ -266,6 +266,18 @@ public:
     return PayloadReleaseResult::kSuccess;
   }
 
+  [[nodiscard]] uint32_t used_blocks() const noexcept
+  {
+    return config_.block_count - free_blocks_;
+  }
+
+  /// Blocks one payload of this size occupies.
+  [[nodiscard]] std::size_t blocks_for(std::size_t size) const noexcept
+  {
+    const std::size_t block = config_.block_size;
+    return size / block + (size % block == 0U ? 0U : 1U);
+  }
+
   [[nodiscard]] PayloadArenaStats stats() const noexcept
   {
     return PayloadArenaStats{config_.block_size,

@@ -16,10 +16,13 @@
       - /blackbox/capture_status
     # Graduated shedding, most important tier first. Under backpressure the
     # recorder gives up tier 3 at the configured high watermark, then tier 2,
-    # then tier 1 as utilization keeps climbing. Tier 0 is never shed by
-    # policy: robot control and state evidence survives to the ring-full
-    # boundary, where it is counted as a ring-full drop instead. Any topic that
-    # is not listed here is tier 3 and is shed first.
+    # then tier 1 as utilization keeps climbing. Utilization is the worse of
+    # two buffers: event descriptors and payload blocks. Tier 0 is never shed
+    # by policy, and the space above the tier 1 watermark (one third of the
+    # headroom over the high watermark) is reserved for it and for control
+    # events. If a buffer still fills completely, a lost tier 0 message is
+    # counted in critical_dropped, sets SHEDDING and raises a critical trigger.
+    # Any topic that is not listed here is tier 3 and is shed first.
     capture.priority_tier_0:
       - /cmd_vel
       - /joint_states

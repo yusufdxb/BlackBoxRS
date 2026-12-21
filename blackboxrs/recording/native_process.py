@@ -94,6 +94,7 @@ class NativeCaptureProcess:
         self._latest_status: dict[str, object] | None = None
         self._final_status: dict[str, object] | None = None
         self._reported_health_states: set[str] = set()
+        self._reported_critical_dropped = 0
         self._rate_status_lines = 0
         self._rate_events_published = 0
         self._rate_status_rejected = 0
@@ -176,6 +177,7 @@ class NativeCaptureProcess:
             self._latest_status = None
             self._final_status = None
             self._reported_health_states.clear()
+            self._reported_critical_dropped = 0
             self._rate_status_lines = 0
             self._rate_events_published = 0
             self._rate_status_rejected = 0
@@ -643,6 +645,27 @@ class NativeCaptureProcess:
             already_reported = isinstance(state, str) and state in self._reported_health_states
             if isinstance(state, str) and state in {"STORAGE_FAULT", "INVARIANT_FAULT"}:
                 self._reported_health_states.add(state)
+            critical = status.get("critical_dropped")
+            critical_loss = (
+                isinstance(critical, int)
+                and not isinstance(critical, bool)
+                and critical > self._reported_critical_dropped
+            )
+            if critical_loss:
+                self._reported_critical_dropped = critical
+        if critical_loss:
+            self._publish_health_event(
+                "capture.native_critical_topic_loss",
+                {
+                    "state": state,
+                    "capture_backend": "cpp",
+                    "evidence_complete": False,
+                    "critical_dropped": critical,
+                    "dropped": status.get("dropped"),
+                    "dropped_bytes": status.get("dropped_bytes"),
+                },
+                severity="critical",
+            )
         if state in {"STORAGE_FAULT", "INVARIANT_FAULT"} and not already_reported:
             self._publish_health_event(
                 "capture.native_health_fault",

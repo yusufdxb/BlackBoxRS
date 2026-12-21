@@ -200,7 +200,8 @@ therefore cannot reorder the incident stream. Clock activation, rollback, and
 forward jumps become bounded control records.
 
 Native trigger emissions are deliberately narrow: configured-topic heartbeat,
-bounded rate deviation, and queue high watermark. Payload exhaustion, storage
+bounded rate deviation, high watermark of the queue or payload buffer, and loss
+of a tier 0 message (queue overflow or payload exhaustion). Other drops, storage
 faults, RMW loss, and clock anomalies are explicit quality or chronology records,
 not trigger codes. TF meaning, process diagnosis, likely causes, and other
 semantic reasoning remain Python responsibilities.

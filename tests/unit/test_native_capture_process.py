@@ -368,6 +368,32 @@ def test_native_process_requires_authoritative_clean_final_status(
     assert event.data["evidence_complete"] is False
 
 
+def test_native_process_reports_each_new_critical_topic_loss(tmp_path: Path):
+    event_bus = EventBus()
+    events = event_bus.subscribe()
+    process = NativeCaptureProcess(
+        CaptureConfig(backend="cpp", native_output_dir=str(tmp_path)),
+        RuntimeConfig(),
+        event_bus,
+        Session(),
+    )
+    # Two alerts with the same count, then the final status with a higher one.
+    for marker, count in (("HEALTH", 0), ("HEALTH", 3), ("HEALTH", 3), ("FINAL", 5)):
+        status = {
+            "schema_version": "blackboxrs.capture_status.v1",
+            "state": "SHEDDING",
+            "critical_dropped": count,
+        }
+        process._inspect_output_line(f"{marker}_STATUS {json.dumps(status)}".encode())
+    seen = []
+    while not events.empty():
+        seen.append(events.get_nowait())
+    assert [e.event_type for e in seen] == ["capture.native_critical_topic_loss"] * 2
+    assert [e.data["critical_dropped"] for e in seen] == [3, 5]
+    assert all(e.severity == "critical" for e in seen)
+    assert all(e.data["evidence_complete"] is False for e in seen)
+
+
 def test_native_process_discards_oversized_unterminated_status_line(
     tmp_path: Path, monkeypatch
 ):

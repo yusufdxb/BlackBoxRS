@@ -77,6 +77,7 @@ not undo them by accident.
 | M19 | A valid footer followed by junk and then trailing magic was labeled clean. | `segment_writer.cpp` | **Fixed.** Clean recovery now requires exact footer-to-magic adjacency, a structurally valid tail, and no parser problem. |
 | M20 | Native and Python recovery metadata parsing accepted resource-unbounded inputs. | `segment_writer.cpp`, `blackboxrs/recording/native.py` | **Fixed for declared inputs.** Python JSON files are capped, and native recovery caps schema/channel counts, aggregate metadata, chunks, and message payloads. The recovery-specific rewrite path still lacks direct libFuzzer coverage. |
 | M21 | An unterminated child log line could grow the Python supervisor's pending buffer without limit. | `blackboxrs/recording/native_process.py` | **Fixed.** Pending status-line assembly is capped and oversized lines are discarded with an explicit diagnostic. |
+| M22 | Shedding looked only at queue depth. With 1 MB messages and a slow writer the payload arena filled at a few percent queue depth, and tier 0 messages were dropped while the state stayed `NORMAL`. | `recorder.cpp` | **Fixed.** Shedding also uses payload blocks, with a reserve for tier 0. Any tier 0 loss sets `SHEDDING` and raises a critical trigger. `LargePayloadsAreShedBeforeTheyCostCriticalMessages` reproduces the case. |
 
 ## Design decision recorded
 

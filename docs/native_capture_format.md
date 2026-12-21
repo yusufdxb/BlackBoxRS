@@ -97,7 +97,7 @@ schema `blackboxrs.capture_status.v1`. The stable fields are:
 
 - recorder state and session ID;
 - received, admitted, committed, durable, and dropped event counts;
-- dropped bytes;
+- dropped bytes, and the count of dropped tier 0 messages (`critical_dropped`);
 - current, capacity, and peak queue depth;
 - storage error count and last accepted global sequence;
 - admission state, writer liveness, sticky writer-fault state, and lost trigger

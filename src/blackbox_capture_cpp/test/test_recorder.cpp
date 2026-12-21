@@ -775,6 +775,119 @@ TEST_F(RecorderNodeTest, OversizedArrivalsStillSatisfyHeartbeatAtCallbackReceipt
   }
 }
 
+struct PressureResult
+{
+  std::string worst_status;
+  std::string final_status;
+  bool saw_shedding{false};
+};
+
+// 1 MB messages on one topic and small ones on another, with a slow writer.
+// 16 MB of payload blocks fill long before the 4096 descriptors do.
+PressureResult run_large_payload_pressure(
+  const std::filesystem::path & directory, const std::string & critical_topic)
+{
+  auto publisher_node = std::make_shared<rclcpp::Node>("pressure_test_publisher");
+  auto image = publisher_node->create_publisher<std_msgs::msg::String>("/pressure_image", 10);
+  auto command = publisher_node->create_publisher<std_msgs::msg::String>("/pressure_cmd", 100);
+  auto parameters = minimal_parameters(directory);
+  for (auto & parameter : parameters) {
+    if (parameter.get_name() == "capture.max_payload_bytes") {
+      parameter = rclcpp::Parameter("capture.max_payload_bytes", 2097152);
+    } else if (parameter.get_name() == "buffer.event_capacity") {
+      parameter = rclcpp::Parameter("buffer.event_capacity", 4096);
+    } else if (parameter.get_name() == "buffer.payload_block_size") {
+      parameter = rclcpp::Parameter("buffer.payload_block_size", 4096);
+    } else if (parameter.get_name() == "buffer.payload_block_count") {
+      parameter = rclcpp::Parameter("buffer.payload_block_count", 4096);
+    } else if (parameter.get_name() == "storage.segment_max_bytes") {
+      parameter = rclcpp::Parameter("storage.segment_max_bytes", 67108864);
+    } else if (parameter.get_name() == "storage.retention_max_bytes") {
+      parameter = rclcpp::Parameter("storage.retention_max_bytes", 268435456);
+    } else if (parameter.get_name() == "storage.segment_max_duration_sec") {
+      parameter = rclcpp::Parameter("storage.segment_max_duration_sec", 5.0);
+    }
+  }
+  parameters.emplace_back(
+    "capture.topics", std::vector<std::string>{"/pressure_image", "/pressure_cmd"});
+  parameters.emplace_back(
+    "capture.priority_tier_0", std::vector<std::string>{critical_topic});
+  parameters.emplace_back("capture.discovery_period_ms", 10);
+  parameters.emplace_back("storage.failure_injection_delay_ms", 40);
+  rclcpp::NodeOptions options;
+  options.parameter_overrides(parameters);
+  auto recorder = std::make_shared<RecorderNode>(options);
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(publisher_node);
+  executor.add_node(recorder);
+  const auto discovery_deadline = std::chrono::steady_clock::now() + 5s;
+  while ((image->get_subscription_count() == 0U || command->get_subscription_count() == 0U) &&
+    std::chrono::steady_clock::now() < discovery_deadline)
+  {
+    executor.spin_some();
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_GT(image->get_subscription_count(), 0U);
+  EXPECT_GT(command->get_subscription_count(), 0U);
+
+  PressureResult result;
+  std_msgs::msg::String large;
+  large.data.assign(1048576U, 'x');
+  std_msgs::msg::String small;
+  small.data.assign(48U, 'c');
+  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    image->publish(large);
+    command->publish(small);
+    executor.spin_some();
+    result.worst_status = recorder->status_json();
+    result.saw_shedding = result.saw_shedding ||
+      result.worst_status.find("\"state\":\"SHEDDING\"") != std::string::npos;
+    std::this_thread::sleep_for(5ms);
+  }
+  executor.remove_node(recorder);
+  executor.remove_node(publisher_node);
+  (void)recorder->drain_and_stop(3s);
+  result.final_status = recorder->status_json();
+  return result;
+}
+
+std::string reason_field(DropReason reason)
+{
+  return "\"reason\":" + std::to_string(static_cast<unsigned int>(reason));
+}
+
+TEST_F(RecorderNodeTest, LargePayloadsAreShedBeforeTheyCostCriticalMessages)
+{
+  TestDirectory directory;
+  const PressureResult result = run_large_payload_pressure(directory.path(), "/pressure_cmd");
+  EXPECT_TRUE(result.saw_shedding);
+  EXPECT_NE(
+    result.worst_status.find(reason_field(DropReason::kLowPriorityShed)), std::string::npos)
+    << "the scenario produced no payload pressure: " << result.worst_status;
+  EXPECT_EQ(
+    result.worst_status.find(reason_field(DropReason::kPayloadExhausted)), std::string::npos)
+    << result.worst_status;
+  EXPECT_EQ(json_uint(result.worst_status, "critical_dropped"), 0U);
+  // Far from descriptor exhaustion, so queue depth alone would not have acted.
+  EXPECT_LT(json_uint(result.worst_status, "queue_peak"), 4096U * 8U / 10U);
+}
+
+TEST_F(RecorderNodeTest, CriticalDropChangesStateAndRaisesATrigger)
+{
+  TestDirectory directory;
+  // The large topic itself is tier 0, so the reserve cannot save it.
+  const PressureResult result = run_large_payload_pressure(directory.path(), "/pressure_image");
+  EXPECT_TRUE(result.saw_shedding);
+  EXPECT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  bool incident = false;
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(directory.path())) {
+    incident = incident || entry.path().filename().string().rfind("incident_", 0U) == 0U;
+  }
+  EXPECT_TRUE(incident) << result.final_status;
+}
+
 TEST_F(RecorderNodeTest, PublisherTypeChangeGetsANewDurableTopicDefinition)
 {
   TestDirectory directory;

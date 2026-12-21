@@ -112,5 +112,22 @@ TEST(SheddingPolicyTest, ShippedWatermarkRatioSpacesTheDefaultRing)
   EXPECT_EQ(watermarks[0], 16129U);
 }
 
+TEST(SheddingPolicyTest, PayloadPressureCountsTheMessageAndKeepsAReserve)
+{
+  // The shipped arena: 16384 blocks of 4 KiB at ratio 0.8.
+  const ShedWatermarks watermarks = make_shed_watermarks(16384U, 0.8);
+  const std::size_t megabyte = 256U;
+
+  EXPECT_FALSE(should_shed_payload(watermarks, 3U, watermarks[3] - megabyte, megabyte));
+  EXPECT_TRUE(should_shed_payload(watermarks, 3U, watermarks[3] - megabyte + 1U, megabyte));
+  EXPECT_FALSE(should_shed_payload(watermarks, 2U, watermarks[3], megabyte));
+  EXPECT_FALSE(should_shed_payload(watermarks, 1U, watermarks[2], megabyte));
+  // Whatever the lower tiers do, at least 1000 blocks stay for tier 0.
+  EXPECT_TRUE(should_shed_payload(watermarks, 1U, watermarks[1], 1U));
+  EXPECT_GE(16384U - watermarks[1], 1000U);
+  EXPECT_FALSE(should_shed_payload(watermarks, kCriticalShedTier, 16384U, megabyte));
+  EXPECT_TRUE(should_shed_payload(watermarks, 200U, watermarks[3], 1U));
+}
+
 }  // namespace
 }  // namespace blackbox_capture
