@@ -174,8 +174,14 @@ the selected aggregate healthy-plus-stale publisher condition passed.
 The post-remediation local regression completed with 686 passed tests and five
 optional dependency skips. Focused manifest, ROS adversarial, provenance,
 result-lifecycle, process-supervision, and rate-boundary suites are reported
-with the exact source commit in the scrubbed summary. A new genuine-data
-reproduction is required whenever protected source or tests change.
+with the exact source commit in the scrubbed summary.
+
+These results belong to that commit (`ec6a902`). The guard, its derivation and
+their tests are unchanged since, and CI enforces that. Shared modules they
+import have changed: `core`, `incident` and `recording`, when the native capture
+plane was merged. The genuine-bag run has not been repeated on the merged tree;
+`scripts/validate_telemetry_public_summary.py` lists the changed files. Its
+synthetic and ROS tests do run on the merged tree.
 
 ## 12. Limitations
 

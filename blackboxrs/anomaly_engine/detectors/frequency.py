@@ -9,6 +9,7 @@ prevents repeated triggers while a noisy rate remains near the entry boundary.
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
 
 from blackboxrs.core.config import FrequencyConfig
@@ -87,9 +88,17 @@ class FrequencyDetector(BaseDetector):
         frequency_hz = event.data.get("frequency_hz")
         if topic is None or frequency_hz is None:
             return None
+        # NaN compares false with every floor: one bad reading during learning
+        # would make the baseline NaN, alert once and then stay latched forever.
+        if not math.isfinite(frequency_hz) or frequency_hz < 0.0:
+            return None
 
         # -- Learning phase ---------------------------------------------------
         if topic not in self._baselines:
+            # A silent topic has no rate to learn. A zero baseline would put
+            # both floors at 0 Hz and no later drop could ever be seen.
+            if frequency_hz <= 0.0:
+                return None
             self._samples[topic].append(frequency_hz)
             if len(self._samples[topic]) < _LEARNING_SAMPLES:
                 return None

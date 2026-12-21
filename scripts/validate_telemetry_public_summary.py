@@ -27,10 +27,10 @@ DEFAULT_SUMMARY = (
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _GIT_OBJECT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
-# Scoped to the telemetry-health evidence, derivation, guard, and test surface
-# that produced genuine_go2_evidence_summary.json so unrelated subsystems
-# (such as the opt-in native C++ capture plane or offline interop adapters)
-# can evolve without falsely invalidating or re-claiming the genuine GO2 run.
+# The guard, its derivation, and their tests: any change here needs a new run on
+# the genuine bag. The rest of the package may change, because the summary only
+# speaks for its validated commit. What did change is printed, not hidden: see
+# "source_changed_since_validation" in the output.
 _PROTECTED_PATHS = (
     "blackboxrs/incident/integrity.py",
     "blackboxrs/prevention/bag_manifest.py",
@@ -105,6 +105,9 @@ def validate(summary_path: Path) -> dict:
         raise ValueError(
             "protected source or tests changed after genuine-data validation"
         )
+    changed = _git(
+        "diff", "--name-only", validated_commit, "HEAD", "--", "blackboxrs", "tests"
+    ).splitlines()
     if provenance.get("validated_worktree_clean") is not True:
         raise ValueError("public summary does not record a clean validation tree")
 
@@ -116,6 +119,8 @@ def validate(summary_path: Path) -> dict:
         "validated_source_tree": validated_tree,
         "canonical_manifest_sha256": manifest_hash,
         "payload_count": len(manifest.payloads),
+        "evidence_applies_to": "the validated commit; not re-run on later source",
+        "source_changed_since_validation": changed,
     }
 
 

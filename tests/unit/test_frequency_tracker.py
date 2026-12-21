@@ -37,6 +37,15 @@ class TestFrequencyTrackerRecord:
         # Should be roughly 100 Hz, allow wide tolerance for CI timing
         assert 30 < freq < 300
 
+    def test_memory_is_bounded_without_readers(self, monkeypatch):
+        now = [0.0]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+        tracker = FrequencyTracker(window_sec=1.0)
+        for _ in range(5000):
+            now[0] += 0.01
+            tracker.record("/scan")
+        assert len(tracker._windows["/scan"]) <= 102
+
     def test_get_all_frequencies(self):
         tracker = FrequencyTracker(window_sec=5.0)
         for _ in range(3):

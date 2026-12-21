@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from blackboxrs.core.config import AnomalyThresholds, DeadTopicConfig, FrequencyConfig
 from blackboxrs.core.schemas import BlackBoxEvent
 from blackboxrs.anomaly_engine.detectors.threshold import ThresholdDetector
@@ -300,6 +302,34 @@ class TestFrequencyDetector:
         assert detector.check(self._make_freq_event("/imu", 90.0)) is None
         assert detector.check(self._make_freq_event("/imu", 60.0)) is None
         assert detector.check(self._make_freq_event("/imu", 60.0)) is not None
+
+    def test_frequency_bad_reading_while_learning_does_not_poison_baseline(self):
+        detector = FrequencyDetector(FrequencyConfig(tolerance_percent=20.0))
+        for hz in [10.0] * 5 + [float("nan"), float("inf"), -1.0] + [10.0] * 5:
+            assert detector.check(self._make_freq_event("/scan", hz)) is None
+        # Healthy samples stay quiet, a bad reading is not a drop, a drop is.
+        for hz in (10.0, 10.0, float("nan"), float("nan"), float("nan")):
+            assert detector.check(self._make_freq_event("/scan", hz)) is None
+        assert detector.check(self._make_freq_event("/scan", 2.0)) is None
+        result = detector.check(self._make_freq_event("/scan", 2.0))
+        assert result is not None
+        assert result.data["threshold"] == pytest.approx(8.0)
+
+    def test_frequency_does_not_learn_a_baseline_from_silence(self):
+        detector = FrequencyDetector(FrequencyConfig(tolerance_percent=20.0))
+        for hz in [0.0] * 20 + [10.0] * 10:
+            assert detector.check(self._make_freq_event("/scan", hz)) is None
+        detector.check(self._make_freq_event("/scan", 2.0))
+        assert detector.check(self._make_freq_event("/scan", 2.0)) is not None
+
+    def test_frequency_latch_fires_again_for_a_second_fault(self):
+        detector = FrequencyDetector(FrequencyConfig(tolerance_percent=20.0))
+        for _ in range(10):
+            detector.check(self._make_freq_event("/scan", 10.0))
+        fired = [detector.check(self._make_freq_event("/scan", hz)) is not None
+                 for hz in [2.0] * 5 + [10.0] + [2.0] * 5]
+        # Once per fault: on the second low sample, again only after recovery.
+        assert [i for i, f in enumerate(fired) if f] == [1, 7]
 
     def test_frequency_min_consecutive_1_reproduces_v040_behavior(self):
         """min_consecutive_samples=1 fires on the first drop."""
