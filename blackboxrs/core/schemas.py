@@ -124,8 +124,6 @@ _SOURCE_TYPE = Literal[
     "anomaly_engine",
     "rosbag_recorder",
     "native_capture",
-    "phm_advisory",
-    "helix_supervisor",
 ]
 _SEVERITY_TYPE = Literal["debug", "info", "warning", "error", "critical"]
 
@@ -267,46 +265,6 @@ class BlackBoxEvent(BaseModel):
         return cls(
             timestamp=Clock.now(),
             source="native_capture",
-            event_type=event_type,
-            severity=severity,
-            data=data,
-            metadata=dict(meta),
-        )
-
-    @classmethod
-    def phm_event(
-        cls,
-        event_type: str,
-        data: dict[str, Any],
-        severity: _SEVERITY_TYPE = "info",
-        *,
-        timestamp: datetime | None = None,
-        **meta: Any,
-    ) -> BlackBoxEvent:
-        """Create an event originating from a Policy Health Monitor stream."""
-        return cls(
-            timestamp=timestamp or Clock.now(),
-            source="phm_advisory",
-            event_type=event_type,
-            severity=severity,
-            data=data,
-            metadata=dict(meta),
-        )
-
-    @classmethod
-    def helix_event(
-        cls,
-        event_type: str,
-        data: dict[str, Any],
-        severity: _SEVERITY_TYPE = "info",
-        *,
-        timestamp: datetime | None = None,
-        **meta: Any,
-    ) -> BlackBoxEvent:
-        """Create an event originating from a HELIX supervision trace."""
-        return cls(
-            timestamp=timestamp or Clock.now(),
-            source="helix_supervisor",
             event_type=event_type,
             severity=severity,
             data=data,
