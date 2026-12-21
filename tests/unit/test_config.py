@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 import pytest
+import yaml
 
 from blackboxrs.core.config import (
     AnomalyEngineConfig,
@@ -59,6 +60,7 @@ class TestDefaultConfig:
     def test_default_frequency_tolerance(self):
         cfg = BlackBoxConfig.default()
         assert cfg.anomaly_engine.frequency.tolerance_percent == 20.0
+        assert cfg.anomaly_engine.frequency.recovery_tolerance_percent == 10.0
 
     def test_default_rosbag2_settings(self):
         cfg = BlackBoxConfig.default()
@@ -152,8 +154,29 @@ class TestConfigFieldAccess:
         assert t.gpu_temp_c == 70.0
 
     def test_frequency_config_fields(self):
-        f = FrequencyConfig(tolerance_percent=30.0)
+        f = FrequencyConfig(
+            tolerance_percent=30.0,
+            recovery_tolerance_percent=12.0,
+            min_consecutive_samples=4,
+        )
         assert f.tolerance_percent == 30.0
+        assert f.recovery_tolerance_percent == 12.0
+        assert f.min_consecutive_samples == 4
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"tolerance_percent": -1.0},
+            {"tolerance_percent": 100.1},
+            {"tolerance_percent": float("nan")},
+            {"tolerance_percent": 20.0, "recovery_tolerance_percent": 20.0},
+            {"tolerance_percent": 20.0, "recovery_tolerance_percent": -1.0},
+            {"min_consecutive_samples": 0},
+        ],
+    )
+    def test_frequency_config_rejects_invalid_hysteresis(self, kwargs):
+        with pytest.raises(ConfigError):
+            FrequencyConfig(**kwargs)
 
     def test_rosbag2_config_fields(self):
         cfg = Rosbag2RecorderConfig(
@@ -252,7 +275,7 @@ class TestUnknownKeys:
     def test_known_keys_do_not_emit_warnings(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ):
-        """A well-formed config must not log any unknown-key warnings —
+        """A well-formed config must not log any unknown-key warnings;
         otherwise the signal gets drowned out by false positives."""
         cfg = BlackBoxConfig(
             log_dir="/tmp/ok",
@@ -305,3 +328,34 @@ class TestCustomDetectorsConfig:
         with caplog.at_level(logging.WARNING, logger="blackboxrs.core.config"):
             BlackBoxConfig.load(config_file)
         assert "Unknown config key" not in caplog.text
+
+
+class TestExistingConfigsStillLoad:
+    """A config written before recovery_tolerance_percent existed must load."""
+
+    @pytest.mark.parametrize("tolerance", [0, 0.5, 1, 5, 9.9, 10, 10.0, 15, 20, 50, 99.9, 100])
+    def test_any_valid_tolerance_loads_alone(self, tmp_path: Path, tolerance):
+        path = tmp_path / "config.yaml"
+        path.write_text(f"anomaly_engine:\n  frequency:\n    tolerance_percent: {tolerance}\n")
+        frequency = BlackBoxConfig.load(path, strict=True).anomaly_engine.frequency
+        assert frequency.tolerance_percent == tolerance
+        assert frequency.recovery_tolerance_percent == tolerance / 2.0
+
+    def test_shipped_configs_load(self, tmp_path: Path):
+        from blackboxrs.cli.app import _DEFAULT_CONFIG_YAML
+
+        root = Path(__file__).resolve().parents[2]
+        sections = set(BlackBoxConfig.default().__dataclass_fields__)
+        shipped = {"init template": _DEFAULT_CONFIG_YAML}
+        for doc in [root / "README.md", *sorted(root.glob("docs/**/*.md"))]:
+            blocks = doc.read_text(encoding="utf-8").split("```yaml\n")[1:]
+            for index, block in enumerate(blocks):
+                text = block.split("```")[0]
+                data = yaml.safe_load(text)
+                if isinstance(data, dict) and set(data) & sections:
+                    shipped[f"{doc.name}#{index}"] = text
+        assert len(shipped) >= 3, shipped.keys()
+        for name, text in shipped.items():
+            path = tmp_path / "config.yaml"
+            path.write_text(text, encoding="utf-8")
+            assert isinstance(BlackBoxConfig.load(path), BlackBoxConfig), name

@@ -13,9 +13,8 @@ from collections import deque
 class FrequencyTracker:
     """Tracks per-topic message frequency using a sliding window.
 
-    Timestamps are recorded in a bounded deque and pruned on every
-    read so that only the most recent *window_sec* seconds of data
-    are retained.
+    Timestamps are pruned on every record and read, so only the most
+    recent *window_sec* seconds of data are retained.
 
     Args:
         window_sec: Width of the sliding window in seconds.  Older
@@ -39,7 +38,10 @@ class FrequencyTracker:
         now = time.monotonic()
         if topic not in self._windows:
             self._windows[topic] = deque()
-        self._windows[topic].append(now)
+        window = self._windows[topic]
+        window.append(now)
+        # Prune here too, so memory stays bounded when nobody reads the rate.
+        self._prune(window)
 
     # -- queries ------------------------------------------------------------
 

@@ -1,0 +1,13 @@
+# Changelog
+
+## Unreleased
+
+### Upgrade notes
+
+- Two frequency detector settings that used to load are now refused with a
+  `ConfigError`: `tolerance_percent` outside 0 to 100, and
+  `min_consecutive_samples` below 1. Use 100 to never fire. A value of 0 or less
+  for `min_consecutive_samples` behaved like 1, so set 1.
+- `recovery_tolerance_percent` is new and optional. It defaults to half of
+  `tolerance_percent` and must be smaller than it. The frequency detector now
+  reports a fault once, then waits for the rate to recover.

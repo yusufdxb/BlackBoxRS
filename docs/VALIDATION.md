@@ -8,12 +8,12 @@ Evidence for each component, with the environment it was observed in. Replay res
 | Observer mode | `tests/integration/test_observer_live.py` fires `anomaly.dead_topic` over DDS within the test's 8 s deadline, with a 1.5 s dead-topic timeout | Docker ROS 2 Humble CI job |
 | Seven detectors | FPR/TPR per detector in `docs/DETECTOR_CHARACTERISTICS.md` | Deterministic synthetic event stream |
 | Event bus, writer, pipeline throughput | `docs/BENCHMARKS.md`, plus a benchmark regression gate | x86_64 workstation and GitHub-hosted CI |
-| Test suite | 547 tests pass, plus 2 gated skips | CI on Python 3.10 / 3.11 / 3.12 |
+| Test suite | Lint, unit and integration tests; native GoogleTest, sanitizer, fuzz and bag-fidelity jobs | CI on Python 3.10 / 3.11 / 3.12, ROS 2 Humble |
 
 ## Tests and CI
 
-- A local run on 2026-11-30 (Python 3.10) gave **530 passed, 3 skipped**. CI currently stops at its lint step, so the 547 figure below is the last recorded CI count and is not re-confirmed.
-- **547 tests pass**, plus 2 gated skips on hosted runners (one rclpy-gated, one gated on a local real-hardware bag not present in CI). CI runs lint + unit + integration on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector-FPR integration check, and a live ROS 2 Humble Docker job on every commit to `main`.
+- CI runs on every pull request and on `main`: lint and tests on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector false-positive check, a live ROS 2 Humble Docker job, and the native jobs (GCC, Clang, ASan, UBSan, format, fuzz smoke, Python interoperability, bag fidelity on two DDS implementations).
+- Local run on 2026-12-21 with ROS 2 Humble, the native package and `mcap` installed: **861 passed, 1 skipped** (it needs a private robot recording), and 225 native tests with 0 failures and 31 skipped. Hosted Python runners have no ROS or `mcap`, so they skip more.
 - **Observer mode, end to end.** `tests/integration/test_observer_live.py` boots a real rclpy publisher and asserts an observer-role daemon fires `anomaly.dead_topic` over DDS within an 8 s deadline after the publisher goes quiet (the 5 s in the original wording was the publish phase; the test's deadline is 8.0 s), inside the Docker Humble CI job.
 
 ## Limitations

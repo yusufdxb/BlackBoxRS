@@ -4,19 +4,24 @@
 ![ROS 2 Humble (verified)](https://img.shields.io/badge/ROS%202-Humble%20(verified)-brightgreen)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
 
-A lightweight daemon watches a ROS 2 robot's graph and host; when a failure fires, it builds a bundle you can read: timeline, raw evidence, a likely-cause narrative and, when one can be derived, a preflight rule you can adopt so the same failure blocks the next launch.
+A lightweight daemon watches a ROS 2 robot's graph and host; when a failure fires, it builds a bundle you can read: timeline, raw evidence, a likely-cause narrative and, when one can be derived, a preflight rule or bounded runtime telemetry contract so the same failure blocks or guards the next launch.
 
 **Turns a robot failure into a full incident report with one command: an incident recorder for ROS 2 that packages a reproducible evidence bundle.**
 
-Validated on a real GO2 recording, about 94k messages over 330 s, replayed offline: zero anomalies raised on the clean recording, and an injected /utlidar/robot_pose dropout reported at the configured 3.0 s dead-topic timeout.
+Validated on a real GO2 recording, about 94k messages over 330 s, replayed offline: zero anomalies raised on the clean recording, and an injected `/utlidar/robot_pose` dropout reported at the configured 3.0 s dead-topic timeout.
 
 ## What it does
 
-- Captures ROS 2 topic and host telemetry and runs seven anomaly detectors, with hysteresis against single noisy samples.
-- Builds an incident bundle in which every claim in `report.md` links to the evidence file behind it.
-- Fingerprints failures, ranks likely causes and attaches a confidence score.
-- Derives a preflight rule from an incident when one can be derived; once adopted, it blocks the next launch if the precursor reappears.
-- Runs onboard or as an observer from a laptop over DDS, and replays recorded bags offline.
+- Captures ROS 2 topic and host telemetry (Python default backend, plus an opt-in bounded C++ capture plane `blackbox_capture_cpp` with MCAP fidelity gates) and runs seven anomaly detectors with hysteresis and latched frequency detection.
+- Builds tamper-evident incident bundles (`manifest.json` integrity verification via `incident verify` and deterministic `incident replay`) in which every claim in `report.md` links to the evidence file behind it.
+- Fingerprints failures, ranks likely causes with graph-churn damping, and attaches a confidence score.
+- Derives preflight rules and experience-derived runtime telemetry contracts from verified bundles (`prevention adopt`, `adopt-telemetry-health`, `guard`).
+
+## Bounded Runtime Telemetry Guard Scope
+
+In a bounded local ROS 2 evaluation, BlackBoxRS derived a telemetry-health contract from genuine GO2 bag evidence and prevented selected semantic arrival-liveness failures while admitting selected nearby healthy conditions. The hardened guard rejected topic remapping, mismatched declared context labels, trusted-evidence tampering, and unsupported dependent-process escape within its documented Linux process model. It enforces exact topic type and compatible QoS. Thresholds remain session-derived and require multi-session and live-robot validation.
+
+Evidence status: stale. The GO2 bag run was done at commit `ec6a902` and has not been repeated on later source ([details](docs/EXPERIENCE_DERIVED_RUNTIME_CONTRACTS.md#11-results)).
 
 ## Results
 
@@ -26,7 +31,7 @@ Validated on a real GO2 recording, about 94k messages over 330 s, replayed offli
 | Recording length (s) | 330 |
 | Anomalies on the clean recording | 0 |
 | Injected `/utlidar/robot_pose` dropout, configured dead-topic timeout (s) | 3.0 |
-| Tests passing, local run | 530 (3 skipped) |
+| Native C++ capture plane | Opt-in (`capture.backend: cpp`); GCC/Clang/ASan/UBSan/libFuzzer & MCAP fidelity gated |
 
 ## Quick start
 
@@ -42,18 +47,19 @@ robot-blackbox start --foreground &    # 2. run the daemon (-f shows live output
 robot-blackbox incident build --since 5m                    # 4. build a bundle
 BUNDLE=$(ls -d ~/.blackboxrs/incidents/inc_* | tail -1)    # newest bundle
 robot-blackbox incident show "$BUNDLE"                      # 5. read the report
-robot-blackbox prevention adopt --from-incident "$BUNDLE"   # 6. adopt a rule
-robot-blackbox preflight               # 7. next launch: the rule fires first
+robot-blackbox incident verify "$BUNDLE"                    # 6. verify checksums
+robot-blackbox prevention adopt --from-incident "$BUNDLE"   # 7. adopt a rule
+robot-blackbox preflight               # 8. next launch: the rule fires first
 ```
 
-Observer mode (capture from a laptop) and the offline replay command are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [docs/RESULTS.md](docs/RESULTS.md).
+Observer mode (capture from a laptop), the opt-in C++ native capture plane, and offline demos are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), [docs/native_capture_architecture.md](docs/native_capture_architecture.md), and [docs/RUNTIME_TELEMETRY_DEMO.md](docs/RUNTIME_TELEMETRY_DEMO.md).
 
 ## Architecture
 
 ```mermaid
 graph TD
     subgraph Daemon["BlackBoxRS daemon"]
-        Monitors["ros_monitor + system_monitor + recording"]
+        Monitors["ros_monitor + system_monitor + recording (Python / opt-in C++)"]
         EventBus["core.event_bus"]
         Anomaly["anomaly_engine"]
         Writer["logging.RotatingJsonlWriter"]
@@ -90,10 +96,10 @@ graph TD
     IncidentDir["~/.blackboxrs/incidents/inc_(id)/"]
     Report --> IncidentDir
 
-    subgraph Preflight["blackboxrs preflight"]
+    subgraph Preflight["blackboxrs preflight & runtime guard"]
         Rules["Loaded PreventionRules (YAML)"]
-        Checks["topic_present / qos_match / node_*"]
-        PReport["PreflightReport: pass / warn / block"]
+        Checks["topic_present / qos_match / telemetry_health"]
+        PReport["PreflightReport & Runtime Guard"]
         Rules --> Checks
         Checks --> PReport
     end
@@ -108,27 +114,25 @@ The full system design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Component | Evidence | Environment |
 |---|---|---|
 | Offline bag replay, dead-topic detector | Clean replay; injected dropout found at 3.0 s | Recorded GO2 bag, replayed offline |
-| Observer mode | Dead topic fires over DDS within 8 s deadline | Docker ROS 2 Humble CI |
+| Observer mode & live ROS integration | Dead topic & adversarial guard tests over DDS | Docker ROS 2 Humble CI |
+| Native C++ capture plane (opt-in) | GCC/Clang/ASan/UBSan/libFuzzer, MCAP fidelity & storage-fault accounting | Hosted CI & Docker Humble |
 | Seven detectors | FPR/TPR per detector | Synthetic event stream |
 | Throughput | Event bus, writer, pipeline benchmarks | Workstation and hosted CI |
-| Test suite | 530 pass, 3 skipped | Local run, Python 3.10 |
 
 ## Limitations
 
 - Capture is single-host: one daemon or one observer describes one host per bundle.
-- Real-robot evidence is offline replay of a recorded GO2 bag, run off to the side of the robot's stack rather than inside its control loop.
+- Real-robot evidence is offline replay of a recorded GO2 bag and bounded local ROS 2 guard evaluations, not live on-robot actuation closure.
 - Detector FPR and TPR are measured on a synthetic stream.
 - Likely-cause weights are hand-calibrated; confidence below 0.5 carries a caveat in the report.
+- The native C++ capture backend remains opt-in behind [docs/native_capture_promotion_gate.md](docs/native_capture_promotion_gate.md).
 
 ## Documentation
 
-- [docs/RESULTS.md](docs/RESULTS.md): the GO2 bag replay with its incident report screenshot, the committed example bundles and the problem statement.
+- [docs/RESULTS.md](docs/RESULTS.md): the GO2 bag replay with its incident report screenshot, committed example bundles, and problem statement.
 - [docs/VALIDATION.md](docs/VALIDATION.md): evidence per component, test and CI details, full limitations.
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): run modes, features, observer quick start, the loop, roadmap.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system design.
-- [docs/QUICKSTART_REMOTE.md](docs/QUICKSTART_REMOTE.md): remote observer walkthrough.
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): throughput benchmarks.
-- [docs/DETECTOR_CHARACTERISTICS.md](docs/DETECTOR_CHARACTERISTICS.md): per-detector FPR and TPR.
-- [docs/design/orphan_detector_producers.md](docs/design/orphan_detector_producers.md): design note.
+- [docs/EXPERIENCE_DERIVED_RUNTIME_CONTRACTS.md](docs/EXPERIENCE_DERIVED_RUNTIME_CONTRACTS.md) & [docs/TELEMETRY_RUNTIME_GUARD.md](docs/TELEMETRY_RUNTIME_GUARD.md): runtime telemetry contracts and guard boundaries.
+- [docs/native_capture_architecture.md](docs/native_capture_architecture.md) & [docs/native_capture_benchmarks.md](docs/native_capture_benchmarks.md): C++ capture plane architecture and benchmarks.
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/QUICKSTART_REMOTE.md](docs/QUICKSTART_REMOTE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/DETECTOR_CHARACTERISTICS.md](docs/DETECTOR_CHARACTERISTICS.md).
 
 MIT license, see [LICENSE](LICENSE). Maintainer: Yusuf Guenena ([yusufdxb](https://github.com/yusufdxb)).
