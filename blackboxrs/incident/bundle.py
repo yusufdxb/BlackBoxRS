@@ -1,5 +1,4 @@
 """On-disk evidence bundle layout: writer and reader.
-
 The bundle directory is the source of truth. This module owns the layout
 contract from ``ARCHITECTURE_PIVOT.md`` §1.2. Tools must not bypass it.
 """

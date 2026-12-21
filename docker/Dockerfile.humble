@@ -110,6 +110,10 @@ COPY pytest.ini ./
 COPY tests/ ./tests/
 COPY scripts/native_capture_bag_gate.py ./scripts/native_capture_bag_gate.py
 COPY scripts/container_native_daemon_smoke.py ./scripts/container_native_daemon_smoke.py
+COPY scripts/telemetry_health_publisher.py ./scripts/telemetry_health_publisher.py
+COPY examples/demo_runtime_telemetry_health.py ./examples/demo_runtime_telemetry_health.py
+COPY examples/telemetry_health/genuine_go2_evidence_summary.json \
+     ./examples/telemetry_health/genuine_go2_evidence_summary.json
 COPY examples/bags/go2_sim_odom_imu.mcap ./examples/bags/go2_sim_odom_imu.mcap
 
 # Keep production last so a target-free `docker build` always produces the

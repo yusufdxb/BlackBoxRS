@@ -1,5 +1,5 @@
 {
-  "hash": "c223ecfefffb5489aefde564fc26ad3b4eba055ef706b6eb3f8e0f8c5d8f868e",
+  "hash": "4df4eed0d0fc68eb7e134474091926075fa065c45dcca94c3d30c76402c704b5",
   "payload": {
     "blackboxrs_version": "0.4.1",
     "nvidia_driver": "570.211.01",
@@ -10,7 +10,7 @@
     },
     "pip_freeze_sha256": "ebe38fc0b06e278a008f2e4d86272332158883d7916542ab87c178ec155a48c9",
     "python": {
-      "executable": "/usr/bin/python3",
+      "executable": "python3",
       "version": "3.10.12"
     },
     "ros_distro": "humble",

@@ -51,7 +51,7 @@
   "versions": {
     "baseline_hash": null,
     "changed": [],
-    "current_hash": "6acc5b50a51f2f1355ba5a82fc9df1e8c6035a6e20b98021b81c261f75a8095b",
+    "current_hash": "44ea1660e1e5fc80960aef55fddd0830b7f5c634e71618971722628f94299b3f",
     "identical": false,
     "only_in_baseline": [],
     "only_in_current": [
@@ -86,7 +86,7 @@
         "key": "pip_freeze_sha256"
       },
       {
-        "after": "/usr/bin/python3",
+        "after": "python3",
         "before": null,
         "key": "python.executable"
       },

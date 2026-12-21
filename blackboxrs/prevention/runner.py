@@ -61,6 +61,11 @@ _CHECK_REGISTRY: dict[str, CheckFn] = {
     "param_value": _adapt(_param_value_check.run),
     "resource_threshold": _adapt(_resource_threshold_check.run),
     "custom_python": _adapt(_custom_python_check.run),
+    "telemetry_health": lambda _check: (
+        "fail",
+        "runtime telemetry-health rules require `prevention guard`; "
+        "preflight cannot guarantee sustained freshness",
+    ),
 }
 
 
