@@ -18,10 +18,6 @@ from .models import (
     LikelyCauseHypothesis,
     TimelineEvent,
 )
-from blackboxrs.prevention.derivation import (
-    PreventionDerivationError,
-    derive_rule_from_incident,
-)
 
 
 _TIMELINE_ROW_LIMIT = 50
@@ -441,6 +437,11 @@ def _recommended_rule_section(
 
 def _yaml_for_top_cause(top: LikelyCauseHypothesis, triggers: list[DetectorTrigger]) -> str | None:
     """Map a top hypothesis to a concrete preflight YAML when possible."""
+    from blackboxrs.prevention.derivation import (
+        PreventionDerivationError,
+        derive_rule_from_incident,
+    )
+
     incident = _minimal_incident_for_rule_render(top)
     try:
         derivation = derive_rule_from_incident(incident, triggers)
