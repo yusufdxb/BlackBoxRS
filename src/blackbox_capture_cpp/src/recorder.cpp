@@ -536,6 +536,9 @@ private:
     while (current == kStarting || current == kNormal || current == kHighWatermark ||
       current == kShedding)
     {
+      if (current == kShedding && desired == kHighWatermark) {
+        return;  // Loss outranks pressure until trigger_tick sees it clear.
+      }
       if (state_.compare_exchange_weak(
           current, desired, std::memory_order_acq_rel,
           std::memory_order_acquire))
@@ -900,6 +903,7 @@ private:
       }
     }
     topic_shed_tiers_.resize(static_cast<std::size_t>(max_topics_) + 1U, kDefaultShedTier);
+    oversize_alert_ns_.resize(static_cast<std::size_t>(max_topics_) + 1U, 0U);
     shed_watermarks_ = make_shed_watermarks(event_ring_->data_capacity(), high_watermark_ratio_);
     payload_watermarks_ = make_shed_watermarks(payload_block_count_, high_watermark_ratio_);
     if (arena_->blocks_for(max_payload_bytes_) >
@@ -1935,6 +1939,9 @@ private:
     const uint64_t sequence = next_sequence();
     const uint64_t size = message ? static_cast<uint64_t>(message->size()) : 0U;
     metrics_->record_received(topic_id, size);
+    const uint8_t tier = topic_id < topic_shed_tiers_.size() ?
+      topic_shed_tiers_[topic_id] :
+      kDefaultShedTier;
     // The low-rate Python bridge samples this preallocated counter array from
     // its own native thread. Callback receipt remains one relaxed atomic add;
     // JSON construction and stdout logging never run on the ingest lane.
@@ -1945,12 +1952,14 @@ private:
       const DropReason reason = writer_faulted_.load(std::memory_order_acquire) ?
         DropReason::kStorageFault : DropReason::kShutdownCutoff;
       metrics_->record_drop(topic_id, reason, size, now, sequence);
+      count_critical_drop(tier);
       return;
     }
 
     ProducerGuard guard(producer_active_);
     if (!guard.acquired) {
       metrics_->record_drop(topic_id, DropReason::kInvariantFault, size, now, sequence);
+      count_critical_drop(tier);
       latch_invariant_fault();
       return;
     }
@@ -1963,13 +1972,11 @@ private:
       const DropReason reason = writer_faulted_.load(std::memory_order_acquire) ?
         DropReason::kStorageFault : DropReason::kShutdownCutoff;
       metrics_->record_drop(topic_id, reason, size, now, sequence);
+      count_critical_drop(tier);
       return;
     }
 
     const std::size_t depth = event_ring_->size();
-    const uint8_t tier = topic_id < topic_shed_tiers_.size() ?
-      topic_shed_tiers_[topic_id] :
-      kDefaultShedTier;
     // An oversized payload is refused by the arena below, whatever the pressure.
     if (should_shed(shed_watermarks_, tier, depth) ||
       (size <= max_payload_bytes_ && should_shed_payload(
@@ -1997,7 +2004,9 @@ private:
         note_pressure_unlocked(now);
       }
       if (tier == kCriticalShedTier) {
-        note_critical_drop_unlocked(topic_id, TriggerCode::kPayloadExhausted, now);
+        note_critical_drop_unlocked(
+          topic_id, TriggerCode::kPayloadExhausted, now,
+          reason != DropReason::kPayloadOversized || oversize_alert_due_unlocked(topic_id, now));
       }
       return;
     }
@@ -2022,7 +2031,7 @@ private:
       metrics_->record_drop(topic_id, DropReason::kRingFull, size, now, sequence);
       note_pressure_unlocked(now);
       if (tier == kCriticalShedTier) {
-        note_critical_drop_unlocked(topic_id, TriggerCode::kQueueOverflow, now);
+        note_critical_drop_unlocked(topic_id, TriggerCode::kQueueOverflow, now, true);
       }
       return;
     }
@@ -2046,23 +2055,56 @@ private:
   }
 
   // The ingest path only counts; trigger_tick turns the count into an alert.
-  void note_critical_drop_unlocked(uint32_t topic_id, TriggerCode code, uint64_t now) noexcept
+  void note_critical_drop_unlocked(
+    uint32_t topic_id, TriggerCode code, uint64_t now, bool alert) noexcept
   {
     last_pressure_ns_ = now;
     set_pressure_state(kShedding);
-    if (critical_dropped_.fetch_add(1U, std::memory_order_acq_rel) == critical_reported_) {
+    critical_dropped_.fetch_add(1U, std::memory_order_acq_rel);
+    if (alert && !critical_pending_) {
+      critical_pending_ = true;
       critical_first_ns_ = now;
       critical_topic_id_ = topic_id;
       critical_code_ = code;
     }
   }
 
+  // Messages above the size limit are lost for as long as the publisher sends
+  // them, without any pressure. Alert once a minute per topic, not per episode.
+  bool oversize_alert_due_unlocked(uint32_t topic_id, uint64_t now) noexcept
+  {
+    uint64_t & last = oversize_alert_ns_[topic_id];
+    if (last != 0U && now - last < 60000000000ULL) {
+      return false;
+    }
+    last = now;
+    return true;
+  }
+
+  // Loss outside the pressure path (storage fault, shutdown). Any thread.
+  void count_critical_drop(uint8_t tier) noexcept
+  {
+    if (tier == kCriticalShedTier) {
+      critical_dropped_.fetch_add(1U, std::memory_order_acq_rel);
+    }
+  }
+
+  void count_critical_drop(const Event & event) noexcept
+  {
+    // Control events are high priority too, but are not serialized messages.
+    if (has_flag(event.header.flags, EventFlag::kSerializedMessage) &&
+      has_flag(event.header.flags, EventFlag::kHighPriority))
+    {
+      count_critical_drop(kCriticalShedTier);
+    }
+  }
+
   void emit_critical_drop_unlocked(uint64_t now)
   {
-    const uint64_t dropped = critical_dropped_.load(std::memory_order_acquire);
-    if (dropped == critical_reported_) {
+    if (!critical_pending_) {
       return;
     }
+    const uint64_t dropped = critical_dropped_.load(std::memory_order_acquire);
     // One alert per pressure episode; the count in the status keeps rising.
     if (!critical_alert_active_) {
       critical_alert_active_ = true;
@@ -2078,12 +2120,21 @@ private:
       enqueue_trigger_unlocked(
         "trigger", critical_topic_id_, EventFlag::kTriggerEvent, payload.str(), now);
     }
-    critical_reported_ = dropped;
+    critical_pending_ = false;
   }
 
   void trigger_tick()
   {
     if (!accepting_.load(std::memory_order_acquire)) {
+      // After a storage fault no trigger can be written, so only the log line
+      // can say that tier 0 messages are being lost.
+      if (!critical_fault_alerted_ && !stop_requested_.load(std::memory_order_acquire) &&
+        critical_dropped_.load(std::memory_order_acquire) > 0U)
+      {
+        critical_fault_alerted_ = true;
+        const std::string status = status_json();
+        RCLCPP_ERROR(node_.get_logger(), "HEALTH_STATUS %s", status.c_str());
+      }
       return;
     }
     ProducerGuard guard(producer_active_);
@@ -2422,6 +2473,7 @@ private:
               event.header.topic_id, DropReason::kStorageFault,
               event.header.payload_size, event.header.monotonic_ns,
               event.header.sequence);
+            count_critical_drop(event);
             event_accounted = true;
           } else {
             const CaptureStatus status = writer_->write_event(event, *arena_);
@@ -2438,6 +2490,7 @@ private:
                 event.header.topic_id, DropReason::kStorageFault,
                 event.header.payload_size, event.header.monotonic_ns,
                 event.header.sequence);
+              count_critical_drop(event);
               event_accounted = true;
               latch_writer_fault();
             }
@@ -2448,6 +2501,7 @@ private:
               event.header.topic_id, DropReason::kStorageFault,
               event.header.payload_size, event.header.monotonic_ns,
               event.header.sequence);
+            count_critical_drop(event);
           }
           reclaim_writer_payload(event);
           throw;
@@ -3012,6 +3066,7 @@ private:
         event.header.topic_id, reason,
         event.header.payload_size, event.header.monotonic_ns,
         event.header.sequence);
+      count_critical_drop(event);
       if (event.payload.valid()) {
         (void)reclaim_ring_->try_push(event.payload, AdmissionClass::kData);
       }
@@ -3139,7 +3194,9 @@ private:
   uint64_t last_pressure_ns_{0U};
   bool pressure_since_tick_{false};
   std::atomic<uint64_t> critical_dropped_{0U};
-  uint64_t critical_reported_{0U};
+  bool critical_pending_{false};
+  bool critical_fault_alerted_{false};
+  std::vector<uint64_t> oversize_alert_ns_;
   uint64_t critical_first_ns_{0U};
   uint32_t critical_topic_id_{0U};
   TriggerCode critical_code_{TriggerCode::kQueueOverflow};

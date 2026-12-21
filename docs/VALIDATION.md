@@ -13,7 +13,7 @@ Evidence for each component, with the environment it was observed in. Replay res
 ## Tests and CI
 
 - CI runs on every pull request and on `main`: lint and tests on Python 3.10 / 3.11 / 3.12, a benchmark regression gate, a detector false-positive check, a live ROS 2 Humble Docker job, and the native jobs (GCC, Clang, ASan, UBSan, format, fuzz smoke, Python interoperability, bag fidelity on two DDS implementations).
-- Local run on 2026-12-21 with ROS 2 Humble, the native package and `mcap` installed: **857 passed, 1 skipped** (it needs a private robot recording), and 223 native tests with 0 failures and 31 skipped. Hosted Python runners have no ROS or `mcap`, so they skip more.
+- Local run on 2026-12-21 with ROS 2 Humble, the native package and `mcap` installed: **861 passed, 1 skipped** (it needs a private robot recording), and 225 native tests with 0 failures and 31 skipped. Hosted Python runners have no ROS or `mcap`, so they skip more.
 - **Observer mode, end to end.** `tests/integration/test_observer_live.py` boots a real rclpy publisher and asserts an observer-role daemon fires `anomaly.dead_topic` over DDS within an 8 s deadline after the publisher goes quiet (the 5 s in the original wording was the publish phase; the test's deadline is 8.0 s), inside the Docker Humble CI job.
 
 ## Limitations

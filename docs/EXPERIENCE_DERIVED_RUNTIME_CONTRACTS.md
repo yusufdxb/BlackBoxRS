@@ -176,13 +176,16 @@ optional dependency skips. Focused manifest, ROS adversarial, provenance,
 result-lifecycle, process-supervision, and rate-boundary suites are reported
 with the exact source commit in the scrubbed summary.
 
-**Evidence status: stale.** The results are authentic, but they belong to commit
-`ec6a902`. Shared modules and tests have changed since then, including
+**Evidence status: stale.** The summary is internally consistent and matches the
+digest pinned in the validator, but its results belong to commit `ec6a902`. Shared modules and tests have changed since then, including
 `tests/unit/test_prevention_rules.py`, and the genuine-bag run needs a private
 recording and has not been repeated. The guard's synthetic and ROS tests run on
 every commit. `scripts/validate_telemetry_public_summary.py` reports the current
 status and lists every changed file. CI shows a stale status as a warning; it
-fails only if the summary was altered or its commit is not in the history.
+fails if the summary was altered or its commit is not in the history. The limit:
+the bag is private, so no check here proves the numbers, and someone who edits
+both the summary and the pinned digest would pass. The git history of those two
+files is the real record.
 
 ## 12. Limitations
 

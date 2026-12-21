@@ -70,6 +70,7 @@ struct CapturedRateStatus
 
 std::mutex g_rate_status_log_mutex;
 std::vector<CapturedRateStatus> g_rate_status_logs;
+std::atomic<unsigned int> g_health_status_lines{0U};
 
 void capture_rate_status_log(
   const rcutils_log_location_t *, int, const char *, rcutils_time_point_value_t,
@@ -84,6 +85,9 @@ void capture_rate_status_log(
     return;
   }
   const std::string message(buffer.data(), static_cast<std::size_t>(length));
+  if (message.rfind("HEALTH_STATUS ", 0U) == 0U) {
+    g_health_status_lines.fetch_add(1U);
+  }
   if (message.rfind("RATE_STATUS ", 0U) != 0U) {
     return;
   }
@@ -775,17 +779,85 @@ TEST_F(RecorderNodeTest, OversizedArrivalsStillSatisfyHeartbeatAtCallbackReceipt
   }
 }
 
+TEST_F(RecorderNodeTest, OversizedCriticalTopicAlertsOnceAMinute)
+{
+  TestDirectory directory;
+  auto publisher_node = std::make_shared<rclcpp::Node>("oversize_test_publisher");
+  auto publisher = publisher_node->create_publisher<std_msgs::msg::String>("/oversize_test", 10);
+  auto parameters = minimal_parameters(directory.path());
+  parameters.emplace_back("capture.topics", std::vector<std::string>{"/oversize_test"});
+  parameters.emplace_back(
+    "capture.priority_tier_0", std::vector<std::string>{"/oversize_test"});
+  parameters.emplace_back("capture.discovery_period_ms", 10);
+  parameters.emplace_back("trigger.dead_topic_timeout_sec", 0.3);
+  rclcpp::NodeOptions options;
+  options.parameter_overrides(parameters);
+  auto recorder = std::make_shared<RecorderNode>(options);
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(publisher_node);
+  executor.add_node(recorder);
+  const auto discovery_deadline = std::chrono::steady_clock::now() + 2s;
+  while (publisher->get_subscription_count() == 0U &&
+    std::chrono::steady_clock::now() < discovery_deadline)
+  {
+    executor.spin_some();
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_GT(publisher->get_subscription_count(), 0U);
+
+  // Messages 300 ms apart: each is its own episode, the state recovers between.
+  g_health_status_lines.store(0U);
+  bool recovered = false;
+  {
+    ScopedRateStatusLogCapture capture;
+    std_msgs::msg::String message;
+    message.data.assign(2048U, 'x');
+    for (int index = 0; index < 5; ++index) {
+      publisher->publish(message);
+      const auto until = std::chrono::steady_clock::now() + 300ms;
+      while (std::chrono::steady_clock::now() < until) {
+        executor.spin_some();
+        std::this_thread::sleep_for(5ms);
+      }
+      recovered = recovered ||
+        recorder->status_json().find("\"state\":\"NORMAL\"") != std::string::npos;
+    }
+  }
+  EXPECT_TRUE(recovered);
+  EXPECT_EQ(json_uint(recorder->status_json(), "critical_dropped"), 5U);
+  EXPECT_EQ(g_health_status_lines.load(), 1U);
+  executor.remove_node(recorder);
+  executor.remove_node(publisher_node);
+  EXPECT_TRUE(recorder->drain_and_stop(2s));
+}
+
 struct PressureResult
 {
   std::string worst_status;
   std::string final_status;
   bool saw_shedding{false};
+  bool loss_without_shedding{false};
 };
+
+// Every tier 0 loss the per-topic ledger holds, whatever the reason.
+uint64_t ledger_drops(const std::string & status, const std::string & topic)
+{
+  const std::string prefix = "\"topic\":\"" + topic + "\",\"reason\":";
+  uint64_t total = 0U;
+  for (std::size_t at = status.find(prefix); at != std::string::npos;
+    at = status.find(prefix, at + 1U))
+  {
+    total += json_uint(status.substr(at), "count");
+  }
+  return total;
+}
 
 // 1 MB messages on one topic and small ones on another, with a slow writer.
 // 16 MB of payload blocks fill long before the 4096 descriptors do.
 PressureResult run_large_payload_pressure(
-  const std::filesystem::path & directory, const std::string & critical_topic)
+  const std::filesystem::path & directory, const std::string & critical_topic,
+  int64_t fail_after_bytes = -1)
 {
   auto publisher_node = std::make_shared<rclcpp::Node>("pressure_test_publisher");
   auto image = publisher_node->create_publisher<std_msgs::msg::String>("/pressure_image", 10);
@@ -814,6 +886,7 @@ PressureResult run_large_payload_pressure(
     "capture.priority_tier_0", std::vector<std::string>{critical_topic});
   parameters.emplace_back("capture.discovery_period_ms", 10);
   parameters.emplace_back("storage.failure_injection_delay_ms", 40);
+  parameters.emplace_back("storage.failure_injection_fail_after_bytes", fail_after_bytes);
   rclcpp::NodeOptions options;
   options.parameter_overrides(parameters);
   auto recorder = std::make_shared<RecorderNode>(options);
@@ -842,8 +915,11 @@ PressureResult run_large_payload_pressure(
     command->publish(small);
     executor.spin_some();
     result.worst_status = recorder->status_json();
-    result.saw_shedding = result.saw_shedding ||
+    const bool shedding =
       result.worst_status.find("\"state\":\"SHEDDING\"") != std::string::npos;
+    result.saw_shedding = result.saw_shedding || shedding;
+    result.loss_without_shedding = result.loss_without_shedding ||
+      (!shedding && json_uint(result.worst_status, "critical_dropped") > 0U);
     std::this_thread::sleep_for(5ms);
   }
   executor.remove_node(recorder);
@@ -872,6 +948,32 @@ TEST_F(RecorderNodeTest, LargePayloadsAreShedBeforeTheyCostCriticalMessages)
   EXPECT_EQ(json_uint(result.worst_status, "critical_dropped"), 0U);
   // Far from descriptor exhaustion, so queue depth alone would not have acted.
   EXPECT_LT(json_uint(result.worst_status, "queue_peak"), 4096U * 8U / 10U);
+  // The backlog outlives the drain deadline: that loss is tier 0 loss too.
+  EXPECT_NE(
+    result.final_status.find(reason_field(DropReason::kShutdownCutoff)), std::string::npos);
+  EXPECT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  EXPECT_EQ(
+    json_uint(result.final_status, "critical_dropped"),
+    ledger_drops(result.final_status, "/pressure_cmd"));
+}
+
+TEST_F(RecorderNodeTest, StorageFaultCountsAndReportsCriticalLoss)
+{
+  TestDirectory directory;
+  g_health_status_lines.store(0U);
+  PressureResult result;
+  {
+    ScopedRateStatusLogCapture capture;
+    result = run_large_payload_pressure(directory.path(), "/pressure_cmd", 4194304);
+  }
+  EXPECT_NE(
+    result.final_status.find(reason_field(DropReason::kStorageFault)), std::string::npos);
+  EXPECT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  EXPECT_EQ(
+    json_uint(result.final_status, "critical_dropped"),
+    ledger_drops(result.final_status, "/pressure_cmd"));
+  // One line for the fault, one for the tier 0 loss that follows it.
+  EXPECT_EQ(g_health_status_lines.load(), 2U);
 }
 
 TEST_F(RecorderNodeTest, CriticalDropChangesStateAndRaisesATrigger)
@@ -880,6 +982,7 @@ TEST_F(RecorderNodeTest, CriticalDropChangesStateAndRaisesATrigger)
   // The large topic itself is tier 0, so the reserve cannot save it.
   const PressureResult result = run_large_payload_pressure(directory.path(), "/pressure_image");
   EXPECT_TRUE(result.saw_shedding);
+  EXPECT_FALSE(result.loss_without_shedding);
   EXPECT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
   bool incident = false;
   for (const auto & entry : std::filesystem::recursive_directory_iterator(directory.path())) {

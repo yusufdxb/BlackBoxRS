@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,10 @@ from blackboxrs.prevention.bag_manifest import (  # noqa: E402
 DEFAULT_SUMMARY = (
     REPO_ROOT / "examples/telemetry_health/genuine_go2_evidence_summary.json"
 )
+# Digest of the committed summary. The bag is private, so nothing here can prove
+# the numbers; the pin makes any edit to them fail until this line is edited too.
+# Someone who changes both passes. The git history of the two is the real record.
+_PINNED_SHA256 = "f3b24d052eff1df62ee74ab9e3ea22b9afefea17053c1fd54feec8c124e81865"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _GIT_OBJECT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -43,7 +48,10 @@ _EVIDENCE_SOURCES = (
 
 
 def validate(summary_path: Path) -> dict:
-    summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    raw = Path(summary_path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _PINNED_SHA256:
+        raise ValueError("public summary does not match the pinned digest")
+    summary = json.loads(raw)
     bag = summary["bag"]
     provenance = summary["provenance"]
     if bag["digest_schema"] != BAG_MANIFEST_SCHEMA:
@@ -116,8 +124,8 @@ def main() -> int:
     commit = report["validated_source_commit"][:7]
     if changed:
         line = (
-            f"Telemetry evidence is STALE: it is authentic and was produced at {commit}, but "
-            f"{len(changed)} source or test files changed since. Repeating it needs the "
+            f"Telemetry evidence is STALE: it is internally consistent, matches the pinned "
+            f"digest and names commit {commit}, but {len(changed)} source or test files changed since. Repeating it needs the "
             "private GO2 bag."
         )
     else:
