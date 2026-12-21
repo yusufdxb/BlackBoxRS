@@ -48,9 +48,9 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-cov",
-    # Pinned to the last ruff release before the last green main run
-    # (2026-07-14). Newer ruff enables more rules by default and fails
-    # lint on unchanged code; bump deliberately with its fixes.
+    "jsonschema>=4.0",
+    # Pinned to the validated ruff release with explicit lint rule selection
+    # below so CI and local runs enforce the exact same checks.
     "ruff==0.15.21",
 ]
 prometheus = [
@@ -77,6 +77,12 @@ include = ["blackboxrs*"]
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+
+# Select explicitly rather than inheriting ruff's default set. The default
+# set is not stable across ruff minor versions, and inheriting it means a
+# routine dependency bump can fail CI on a tree that did not change.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 # Pytest configuration lives in pytest.ini so the test path stays
 # robust when /opt/ros/<distro>/setup.bash has been sourced (we have to
