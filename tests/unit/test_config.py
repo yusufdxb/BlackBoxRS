@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 import pytest
+import yaml
 
 from blackboxrs.core.config import (
     AnomalyEngineConfig,
@@ -165,8 +166,9 @@ class TestConfigFieldAccess:
     @pytest.mark.parametrize(
         "kwargs",
         [
-            {"tolerance_percent": 0.0},
-            {"tolerance_percent": 100.0},
+            {"tolerance_percent": -1.0},
+            {"tolerance_percent": 100.1},
+            {"tolerance_percent": float("nan")},
             {"tolerance_percent": 20.0, "recovery_tolerance_percent": 20.0},
             {"tolerance_percent": 20.0, "recovery_tolerance_percent": -1.0},
             {"min_consecutive_samples": 0},
@@ -326,3 +328,34 @@ class TestCustomDetectorsConfig:
         with caplog.at_level(logging.WARNING, logger="blackboxrs.core.config"):
             BlackBoxConfig.load(config_file)
         assert "Unknown config key" not in caplog.text
+
+
+class TestExistingConfigsStillLoad:
+    """A config written before recovery_tolerance_percent existed must load."""
+
+    @pytest.mark.parametrize("tolerance", [0, 0.5, 1, 5, 9.9, 10, 10.0, 15, 20, 50, 99.9, 100])
+    def test_any_valid_tolerance_loads_alone(self, tmp_path: Path, tolerance):
+        path = tmp_path / "config.yaml"
+        path.write_text(f"anomaly_engine:\n  frequency:\n    tolerance_percent: {tolerance}\n")
+        frequency = BlackBoxConfig.load(path, strict=True).anomaly_engine.frequency
+        assert frequency.tolerance_percent == tolerance
+        assert frequency.recovery_tolerance_percent == tolerance / 2.0
+
+    def test_shipped_configs_load(self, tmp_path: Path):
+        from blackboxrs.cli.app import _DEFAULT_CONFIG_YAML
+
+        root = Path(__file__).resolve().parents[2]
+        sections = set(BlackBoxConfig.default().__dataclass_fields__)
+        shipped = {"init template": _DEFAULT_CONFIG_YAML}
+        for doc in [root / "README.md", *sorted(root.glob("docs/**/*.md"))]:
+            blocks = doc.read_text(encoding="utf-8").split("```yaml\n")[1:]
+            for index, block in enumerate(blocks):
+                text = block.split("```")[0]
+                data = yaml.safe_load(text)
+                if isinstance(data, dict) and set(data) & sections:
+                    shipped[f"{doc.name}#{index}"] = text
+        assert len(shipped) >= 3, shipped.keys()
+        for name, text in shipped.items():
+            path = tmp_path / "config.yaml"
+            path.write_text(text, encoding="utf-8")
+            assert isinstance(BlackBoxConfig.load(path), BlackBoxConfig), name

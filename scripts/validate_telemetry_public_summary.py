@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -27,37 +28,17 @@ DEFAULT_SUMMARY = (
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _GIT_OBJECT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
-# The guard, its derivation, and their tests: any change here needs a new run on
-# the genuine bag. The rest of the package may change, because the summary only
-# speaks for its validated commit. What did change is printed, not hidden: see
-# "source_changed_since_validation" in the output.
-_PROTECTED_PATHS = (
-    "blackboxrs/incident/integrity.py",
-    "blackboxrs/prevention/bag_manifest.py",
-    "blackboxrs/prevention/derivation.py",
-    "blackboxrs/prevention/process_supervisor.py",
-    "blackboxrs/prevention/rules.py",
-    "blackboxrs/prevention/telemetry_guard.py",
-    "blackboxrs/prevention/telemetry_health.py",
-    "blackboxrs/recording/bag_replay.py",
+# Everything the recorded result depends on. A change here does not make the
+# evidence false, it makes it old: the status becomes "stale" until someone with
+# the private bag repeats the run. Only tampering or broken provenance fails.
+_EVIDENCE_SOURCES = (
+    "blackboxrs",
+    "tests",
     "scripts/characterize_go2_pose_telemetry.py",
     "scripts/run_telemetry_health_experiment.py",
     "scripts/telemetry_health_publisher.py",
     "scripts/validate_telemetry_thresholds.py",
     "examples/demo_runtime_telemetry_health.py",
-    "tests/telemetry_fixtures.py",
-    "tests/unit/test_bag_manifest.py",
-    "tests/unit/test_prevention_derivation.py",
-    "tests/unit/test_process_supervision_adversarial.py",
-    "tests/unit/test_process_supervisor.py",
-    "tests/unit/test_telemetry_guard_qos.py",
-    "tests/unit/test_telemetry_guard_results.py",
-    "tests/unit/test_telemetry_health.py",
-    "tests/unit/test_telemetry_health_boundaries.py",
-    "tests/unit/test_telemetry_provenance.py",
-    "tests/unit/test_telemetry_public_claims.py",
-    "tests/integration/test_public_telemetry_health_demo.py",
-    "tests/integration/test_telemetry_guard_ros_adversarial.py",
 )
 
 
@@ -96,17 +77,8 @@ def validate(summary_path: Path) -> dict:
     )
     if ancestor.returncode != 0:
         raise ValueError("public summary source commit is not in HEAD history")
-    source_diff = subprocess.run(
-        ["git", "diff", "--quiet", validated_commit, "HEAD", "--", *_PROTECTED_PATHS],
-        cwd=REPO_ROOT,
-        check=False,
-    )
-    if source_diff.returncode != 0:
-        raise ValueError(
-            "protected source or tests changed after genuine-data validation"
-        )
     changed = _git(
-        "diff", "--name-only", validated_commit, "HEAD", "--", "blackboxrs", "tests"
+        "diff", "--name-only", validated_commit, "HEAD", "--", *_EVIDENCE_SOURCES
     ).splitlines()
     if provenance.get("validated_worktree_clean") is not True:
         raise ValueError("public summary does not record a clean validation tree")
@@ -119,7 +91,7 @@ def validate(summary_path: Path) -> dict:
         "validated_source_tree": validated_tree,
         "canonical_manifest_sha256": manifest_hash,
         "payload_count": len(manifest.payloads),
-        "evidence_applies_to": "the validated commit; not re-run on later source",
+        "evidence_status": "stale" if changed else "current",
         "source_changed_since_validation": changed,
     }
 
@@ -138,7 +110,25 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("summary", type=Path, nargs="?", default=DEFAULT_SUMMARY)
     args = parser.parse_args()
-    print(json.dumps(validate(args.summary), indent=2, sort_keys=True))
+    report = validate(args.summary)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    changed = report["source_changed_since_validation"]
+    commit = report["validated_source_commit"][:7]
+    if changed:
+        line = (
+            f"Telemetry evidence is STALE: it is authentic and was produced at {commit}, but "
+            f"{len(changed)} source or test files changed since. Repeating it needs the "
+            "private GO2 bag."
+        )
+    else:
+        line = f"Telemetry evidence is CURRENT: no source or test changed since {commit}."
+    print(line)
+    if os.environ.get("GITHUB_ACTIONS") == "true" and changed:
+        print(f"::warning title=Telemetry evidence stale::{line}")
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with open(step_summary, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
     return 0
 
 

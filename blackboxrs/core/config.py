@@ -155,17 +155,22 @@ class FrequencyConfig:
     ``tolerance_percent`` controls entry into the anomalous state. The
     detector enters when the rate remains below that percentage from the
     learned baseline. ``recovery_tolerance_percent`` controls exit and must
-    represent a point closer to the baseline for effective hysteresis.
+    represent a point closer to the baseline for effective hysteresis. When it
+    is not given it is half the entry tolerance, so a config that only sets
+    ``tolerance_percent`` stays valid at any value. 0 fires on any drop below
+    the baseline and 100 never fires.
     """
 
     tolerance_percent: float = 20.0
-    recovery_tolerance_percent: float = 10.0
+    recovery_tolerance_percent: float | None = None
     min_consecutive_samples: int = 2
 
     def __post_init__(self) -> None:
-        if not 0.0 < self.tolerance_percent < 100.0:
+        if not 0.0 <= self.tolerance_percent <= 100.0:
             raise ConfigError("frequency tolerance_percent must be between 0 and 100")
-        if not 0.0 <= self.recovery_tolerance_percent < self.tolerance_percent:
+        if self.recovery_tolerance_percent is None:
+            self.recovery_tolerance_percent = self.tolerance_percent / 2.0
+        elif not 0.0 <= self.recovery_tolerance_percent < self.tolerance_percent:
             raise ConfigError(
                 "frequency recovery_tolerance_percent must be non-negative "
                 "and smaller than tolerance_percent"

@@ -176,12 +176,13 @@ optional dependency skips. Focused manifest, ROS adversarial, provenance,
 result-lifecycle, process-supervision, and rate-boundary suites are reported
 with the exact source commit in the scrubbed summary.
 
-These results belong to that commit (`ec6a902`). The guard, its derivation and
-their tests are unchanged since, and CI enforces that. Shared modules they
-import have changed: `core`, `incident` and `recording`, when the native capture
-plane was merged. The genuine-bag run has not been repeated on the merged tree;
-`scripts/validate_telemetry_public_summary.py` lists the changed files. Its
-synthetic and ROS tests do run on the merged tree.
+**Evidence status: stale.** The results are authentic, but they belong to commit
+`ec6a902`. Shared modules and tests have changed since then, including
+`tests/unit/test_prevention_rules.py`, and the genuine-bag run needs a private
+recording and has not been repeated. The guard's synthetic and ROS tests run on
+every commit. `scripts/validate_telemetry_public_summary.py` reports the current
+status and lists every changed file. CI shows a stale status as a warning; it
+fails only if the summary was altered or its commit is not in the history.
 
 ## 12. Limitations
 

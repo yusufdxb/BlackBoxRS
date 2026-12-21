@@ -16,11 +16,12 @@ Validated on a real GO2 recording, about 94k messages over 330 s, replayed offli
 - Builds tamper-evident incident bundles (`manifest.json` integrity verification via `incident verify` and deterministic `incident replay`) in which every claim in `report.md` links to the evidence file behind it.
 - Fingerprints failures, ranks likely causes with graph-churn damping, and attaches a confidence score.
 - Derives preflight rules and experience-derived runtime telemetry contracts from verified bundles (`prevention adopt`, `adopt-telemetry-health`, `guard`).
-- Supports offline/simulated flight-recorder ingestion and deterministic replay of Policy Health Monitor (PHM) advisory verdicts and HELIX supervision traces.
 
 ## Bounded Runtime Telemetry Guard Scope
 
 In a bounded local ROS 2 evaluation, BlackBoxRS derived a telemetry-health contract from genuine GO2 bag evidence and prevented selected semantic arrival-liveness failures while admitting selected nearby healthy conditions. The hardened guard rejected topic remapping, mismatched declared context labels, trusted-evidence tampering, and unsupported dependent-process escape within its documented Linux process model. It enforces exact topic type and compatible QoS. Thresholds remain session-derived and require multi-session and live-robot validation.
+
+Evidence status: stale. The GO2 bag run was done at commit `ec6a902` and has not been repeated on later source ([details](docs/EXPERIENCE_DERIVED_RUNTIME_CONTRACTS.md#11-results)).
 
 ## Results
 
