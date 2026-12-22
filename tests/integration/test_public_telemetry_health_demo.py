@@ -37,7 +37,7 @@ def test_public_demo_proves_presence_gap_and_nearby_healthy_case(
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=24,
+        timeout=600,  # Every step inside has its own limit and ends on a condition.
         check=False,
     )
 

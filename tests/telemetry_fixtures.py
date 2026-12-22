@@ -52,6 +52,14 @@ OFFERED_QOS = {
 }
 
 
+# Startup delay of the recorded session; the contract derives a 0.5 s grace.
+RECORDED_STARTUP_DELAY_SEC = 0.158142077
+# Derives a 15 s grace, for ROS cases that are not about startup. DDS discovery
+# alone can take longer than 0.5 s, and the guard then reports "no_publisher"
+# for a publisher that exists. With 15 s such a verdict means what it says.
+PATIENT_STARTUP_DELAY_SEC = 5.0
+
+
 @dataclass(frozen=True)
 class TelemetryProvenanceFixture:
     """Paths and validated models produced by the real provenance path."""
@@ -70,12 +78,14 @@ class TelemetryProvenanceFixture:
 
 
 def healthy_statistics(
-    *, message_count: int = 6177
+    *,
+    message_count: int = 6177,
+    startup_delay_sec: float = RECORDED_STARTUP_DELAY_SEC,
 ) -> HealthyTelemetryStatistics:
     """Return deterministic healthy statistics selecting the 15 Hz rule."""
     return HealthyTelemetryStatistics(
         message_count=message_count,
-        startup_delay_sec=0.158142077,
+        startup_delay_sec=startup_delay_sec,
         observed_duration_sec=329.443225884,
         mean_rate_hz=18.746780976988813,
         median_rate_hz=18.756079021048965,
@@ -108,6 +118,7 @@ def write_evidence(
     message_type: str = MESSAGE_TYPE,
     declared_context_label: str = GRAPH_CONTEXT,
     offered_qos: dict[str, object] | None = None,
+    startup_delay_sec: float = RECORDED_STARTUP_DELAY_SEC,
 ) -> tuple[Path, Path]:
     """Write a minimal deterministic source bag and evidence document."""
     root = Path(root)
@@ -126,7 +137,9 @@ def write_evidence(
         b"SQLite format 3\0deterministic telemetry provenance fixture\n"
     )
 
-    stats = healthy_statistics(message_count=message_count)
+    stats = healthy_statistics(
+        message_count=message_count, startup_delay_sec=startup_delay_sec
+    )
     bag_manifest = build_bag_manifest(bag_path)
     evidence = TelemetryHealthEvidence(
         schema_version="telemetry-health-evidence-v2",
@@ -255,12 +268,15 @@ def build_telemetry_provenance_fixture(
     root: Path,
     *,
     message_count: int = 6177,
+    startup_delay_sec: float = RECORDED_STARTUP_DELAY_SEC,
 ) -> TelemetryProvenanceFixture:
     """Build and verify the complete adoption-to-runtime provenance path."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     bundle_path, event, trigger, incident = write_finalized_incident(root)
-    evidence_path, bag_path = write_evidence(root, message_count=message_count)
+    evidence_path, bag_path = write_evidence(
+        root, message_count=message_count, startup_delay_sec=startup_delay_sec
+    )
     reader = BundleReader(bundle_path)
     derivation = derive_telemetry_health_rule(reader, evidence_path)
     rules_dir = root / "rules"

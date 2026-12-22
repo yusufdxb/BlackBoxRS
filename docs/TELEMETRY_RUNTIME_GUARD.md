@@ -81,6 +81,20 @@ Runtime adoption and enforcement separate three properties:
 The trusted fingerprint is a local pin. There is no signature identity model,
 certificate chain, or cryptographic-authenticity claim.
 
+## Startup limit
+
+The startup grace is derived from the recorded session: 0.5 seconds for the GO2
+contract. The clock starts before the guard creates its own ROS node, so node
+setup and DDS discovery both use up that time. If they take longer, the guard
+blocks a healthy stream and reports `no_publisher`, although a publisher exists.
+It cannot tell "not discovered yet" from "not there". This fails closed: the
+dependent is never started. Treat `no_publisher` right after launch as a reason
+to check the graph, not as proof that the publisher is missing.
+
+The ROS tests and the public demo use a contract with a 15 second grace, so that
+their verdicts do not depend on discovery speed. One test covers the 0.5 second
+contract itself.
+
 ## Timing boundary
 
 Qualification time and supervision time are independent. Each invocation first

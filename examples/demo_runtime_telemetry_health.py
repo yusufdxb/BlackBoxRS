@@ -26,6 +26,7 @@ from blackboxrs.prevention.rules import PreflightCheck, make_rule, save_rule  # 
 from tests.telemetry_fixtures import (  # noqa: E402
     GRAPH_CONTEXT,
     TOPIC,
+    PATIENT_STARTUP_DELAY_SEC,
     build_telemetry_provenance_fixture,
 )
 
@@ -71,7 +72,7 @@ def _start_publisher(
     env: dict[str, str],
     *,
     duration_sec: float,
-    silent_after_sec: float | None = None,
+    silent_when_exists: Path | None = None,
 ) -> subprocess.Popen[str]:
     command = [
         sys.executable,
@@ -83,8 +84,8 @@ def _start_publisher(
         "--duration-sec",
         str(duration_sec),
     ]
-    if silent_after_sec is not None:
-        command.extend(["--silent-after-sec", str(silent_after_sec)])
+    if silent_when_exists is not None:
+        command.extend(["--silent-when-exists", str(silent_when_exists)])
     return subprocess.Popen(
         command,
         cwd=REPO_ROOT,
@@ -120,7 +121,7 @@ subscription = node.create_subscription(
     lambda _message: seen.__setitem__(0, True),
     qos,
 )
-deadline = time.monotonic() + 4.0
+deadline = time.monotonic() + 60.0
 while not seen[0] and time.monotonic() < deadline:
     rclpy.spin_once(node, timeout_sec=0.05)
 node.destroy_subscription(subscription)
@@ -135,7 +136,7 @@ raise SystemExit(0 if seen[0] else 1)
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=6,
+        timeout=90,
         check=False,
     )
     if process.poll() is not None:
@@ -190,17 +191,17 @@ def _run_guard_case(
     rule_fingerprint: str,
     publisher_duration_sec: float,
     monitor_duration_sec: float,
-    silent_after_sec: float | None = None,
+    silent_once_dependent_runs: bool = False,
 ) -> tuple[dict[str, Any], subprocess.Popen[str]]:
+    result_path = out_dir / f"{name}_guard_result.json"
+    marker = out_dir / f"{name}_dependent_started"
     publisher = _start_publisher(
         env,
         duration_sec=publisher_duration_sec,
-        silent_after_sec=silent_after_sec,
+        silent_when_exists=marker if silent_once_dependent_runs else None,
     )
     try:
         _await_publisher_message(publisher, env)
-        result_path = out_dir / f"{name}_guard_result.json"
-        marker = out_dir / f"{name}_dependent_started"
         completed = subprocess.run(
             _guard_command(
                 rule_path=rule_path,
@@ -214,7 +215,7 @@ def _run_guard_case(
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=monitor_duration_sec + 8,
+            timeout=monitor_duration_sec + 90,
             check=False,
         )
         if not result_path.exists():
@@ -262,7 +263,7 @@ def _run_presence_check(
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=6,
+        timeout=60,
         check=False,
     )
     return {
@@ -296,7 +297,9 @@ def run(out_dir: Path, domain_start: int) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     genuine = json.loads(GENUINE_SUMMARY.read_text(encoding="utf-8"))
-    fixture = build_telemetry_provenance_fixture(out_dir / "provenance")
+    fixture = build_telemetry_provenance_fixture(
+        out_dir / "provenance", startup_delay_sec=PATIENT_STARTUP_DELAY_SEC
+    )
     assert fixture.rule.rule_fingerprint is not None
 
     print("[1/6] Genuine GO2 evidence reference")
@@ -320,6 +323,11 @@ def run(out_dir: Path, domain_start: int) -> dict[str, Any]:
     print(f"  topic: {fixture.contract.topic}")
     print(f"  minimum_rate_hz: {fixture.contract.minimum_rate_hz}")
     print(f"  stale_timeout_sec: {fixture.contract.stale_timeout_sec}")
+    print(
+        f"  startup_grace_sec: {fixture.contract.startup_grace_sec} "
+        "(outlasts DDS discovery; the recorded GO2 session derives "
+        f"{genuine['selected_thresholds']['startup_grace_sec']})"
+    )
 
     silent_env = {
         **os.environ,
@@ -333,9 +341,9 @@ def run(out_dir: Path, domain_start: int) -> dict[str, Any]:
         out_dir=out_dir,
         rule_path=fixture.rule_path,
         rule_fingerprint=fixture.rule.rule_fingerprint,
-        publisher_duration_sec=12,
+        publisher_duration_sec=300,
         monitor_duration_sec=6,
-        silent_after_sec=4,
+        silent_once_dependent_runs=True,
     )
     try:
         presence = _run_presence_check(
@@ -363,7 +371,7 @@ def run(out_dir: Path, domain_start: int) -> dict[str, Any]:
         out_dir=out_dir,
         rule_path=fixture.rule_path,
         rule_fingerprint=fixture.rule.rule_fingerprint,
-        publisher_duration_sec=10,
+        publisher_duration_sec=300,
         monitor_duration_sec=1,
     )
     _stop_process_group(healthy_publisher)

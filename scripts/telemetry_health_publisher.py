@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from pathlib import Path
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
@@ -24,6 +25,24 @@ def main() -> int:
     parser.add_argument("--duration-sec", type=float, default=30.0)
     parser.add_argument("--startup-delay-sec", type=float, default=0.0)
     parser.add_argument("--silent-after-sec", type=float, default=None)
+    parser.add_argument(
+        "--silent-when-exists",
+        type=Path,
+        default=None,
+        help="Go silent for good once this file exists.",
+    )
+    parser.add_argument(
+        "--silent-after-guard-sec",
+        type=float,
+        default=None,
+        help="Go silent this long after the guard's subscription is discovered.",
+    )
+    parser.add_argument(
+        "--exit-after-guard-sec",
+        type=float,
+        default=None,
+        help="Exit this long after the guard's subscription is discovered.",
+    )
     parser.add_argument("--pause-at-sec", type=float, default=None)
     parser.add_argument("--pause-duration-sec", type=float, default=0.0)
     parser.add_argument("--freeze-after-sec", type=float, default=None)
@@ -62,6 +81,12 @@ def main() -> int:
     next_publish = started + args.startup_delay_sec
     sent = 0
     frozen_stamp = None
+    marker_seen = False
+    guard_seen_at = None
+    watch_guard = (
+        args.silent_after_guard_sec is not None
+        or args.exit_after_guard_sec is not None
+    )
     try:
         while rclpy.ok() and time.monotonic() - started < args.duration_sec:
             now = time.monotonic()
@@ -69,6 +94,19 @@ def main() -> int:
             if now < next_publish:
                 continue
             elapsed = now - started
+            if watch_guard and guard_seen_at is None and any(
+                info.node_name == "blackbox_telemetry_guard"
+                for info in node.get_subscriptions_info_by_topic(args.topic)
+            ):
+                guard_seen_at = now
+            since_guard = now - guard_seen_at if guard_seen_at is not None else -1.0
+            if (
+                args.exit_after_guard_sec is not None
+                and since_guard >= args.exit_after_guard_sec
+            ):
+                break
+            if args.silent_when_exists is not None and not marker_seen:
+                marker_seen = args.silent_when_exists.exists()
             paused = (
                 args.pause_at_sec is not None
                 and args.pause_at_sec
@@ -76,8 +114,15 @@ def main() -> int:
                 < args.pause_at_sec + args.pause_duration_sec
             )
             silent = (
-                args.silent_after_sec is not None
-                and elapsed >= args.silent_after_sec
+                marker_seen
+                or (
+                    args.silent_after_sec is not None
+                    and elapsed >= args.silent_after_sec
+                )
+                or (
+                    args.silent_after_guard_sec is not None
+                    and since_guard >= args.silent_after_guard_sec
+                )
             )
             capped = args.max_messages is not None and sent >= args.max_messages
             if not paused and not silent and not capped:

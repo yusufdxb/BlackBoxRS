@@ -16,6 +16,7 @@ import pytest
 
 from tests.telemetry_fixtures import (
     GRAPH_CONTEXT,
+    PATIENT_STARTUP_DELAY_SEC,
     TOPIC,
     TelemetryProvenanceFixture,
     build_telemetry_provenance_fixture,
@@ -30,6 +31,8 @@ pytest.importorskip("std_msgs.msg", reason="wrong-type ROS test requires std_msg
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PUBLISHER = _REPO_ROOT / "scripts" / "telemetry_health_publisher.py"
+# Upper limit for steps that end on a condition. It costs no time when they work.
+_PATIENCE_SEC = 90.0
 
 
 @dataclass(frozen=True)
@@ -43,8 +46,10 @@ class _GuardOutcome:
 def telemetry_provenance(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> TelemetryProvenanceFixture:
+    """The contract with a startup grace that outlasts DDS discovery."""
     return build_telemetry_provenance_fixture(
-        tmp_path_factory.mktemp("telemetry_ros_provenance")
+        tmp_path_factory.mktemp("telemetry_ros_provenance"),
+        startup_delay_sec=PATIENT_STARTUP_DELAY_SEC,
     )
 
 
@@ -74,8 +79,9 @@ def _start_pose_publisher(
     env: dict[str, str],
     *,
     topic: str = TOPIC,
-    duration_sec: float = 6.0,
-    silent_after_sec: float | None = None,
+    startup_delay_sec: float = 0.0,
+    silent_after_guard_sec: float | None = None,
+    exit_after_guard_sec: float | None = None,
     best_effort: bool = False,
     depth: int = 1,
     transient_local: bool = False,
@@ -88,12 +94,16 @@ def _start_pose_publisher(
         "--rate-hz",
         "20",
         "--duration-sec",
-        str(duration_sec),
+        str(4 * _PATIENCE_SEC),
+        "--startup-delay-sec",
+        str(startup_delay_sec),
         "--depth",
         str(depth),
     ]
-    if silent_after_sec is not None:
-        command.extend(["--silent-after-sec", str(silent_after_sec)])
+    if silent_after_guard_sec is not None:
+        command.extend(["--silent-after-guard-sec", str(silent_after_guard_sec)])
+    if exit_after_guard_sec is not None:
+        command.extend(["--exit-after-guard-sec", str(exit_after_guard_sec)])
     if best_effort:
         command.append("--best-effort")
     if transient_local:
@@ -122,7 +132,7 @@ def _start_string_publisher(
         "node=rclpy.create_node('telemetry_wrong_type_publisher');"
         f"pub=node.create_publisher(String,{TOPIC!r},1);"
         "start=time.monotonic();"
-        "\nwhile time.monotonic()-start < 6.0:"
+        f"\nwhile time.monotonic()-start < {4 * _PATIENCE_SEC}:"
         "\n msg=String();msg.data='spoof';pub.publish(msg);"
         "rclpy.spin_once(node,timeout_sec=0.001);time.sleep(0.05)"
         "\nnode.destroy_node();rclpy.shutdown()"
@@ -169,7 +179,7 @@ publisher = node.create_publisher(PoseStamped, {TOPIC!r}, qos)
 started = time.monotonic()
 next_publish = started
 marker_seen = None
-while time.monotonic() - started < 8.0:
+while time.monotonic() - started < {4 * _PATIENCE_SEC}:
     now = time.monotonic()
     rclpy.spin_once(node, timeout_sec=0.001)
     if marker_seen is None and marker.exists():
@@ -260,7 +270,7 @@ def _run_guard(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        timeout=12,
+        timeout=_PATIENCE_SEC,
         check=False,
     )
     result = (
@@ -325,7 +335,7 @@ subscription = node.create_subscription(
     lambda _message: seen.__setitem__(0, True),
     qos,
 )
-deadline = time.monotonic() + 4.0
+deadline = time.monotonic() + {_PATIENCE_SEC}
 while not seen[0] and time.monotonic() < deadline:
     rclpy.spin_once(node, timeout_sec=0.05)
 node.destroy_subscription(subscription)
@@ -340,7 +350,7 @@ raise SystemExit(0 if seen[0] else 1)
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        timeout=6.0,
+        timeout=_PATIENCE_SEC + 30.0,
         check=False,
     )
     assert process.poll() is None, process.stdout.read() if process.stdout else ""
@@ -456,6 +466,28 @@ def test_correct_traffic_under_mismatched_declared_context_label_is_refused(
     assert not outcome.dependent_marker.exists()
 
 
+def test_recorded_startup_grace_fails_closed_without_a_first_message(
+    tmp_path: Path,
+    ros_env: dict[str, str],
+    publishers: list[subprocess.Popen[str]],
+) -> None:
+    """The contract derived from the recorded session waits 0.5 s, no longer."""
+    recorded = build_telemetry_provenance_fixture(tmp_path / "recorded")
+    assert recorded.contract.startup_grace_sec == 0.5
+    _start_pose_publisher(publishers, ros_env, startup_delay_sec=4 * _PATIENCE_SEC)
+
+    result = _assert_blocked_without_dependent(
+        _run_guard(tmp_path, recorded, ros_env)
+    )
+
+    # Known limit: which of the two it says depends on whether DDS discovery
+    # finished inside the grace. Both block. See TELEMETRY_RUNTIME_GUARD.md.
+    assert result["reason"] in {"no_publisher", "startup_timeout"}
+    assert result["observed_messages"] == 0
+    # Not before the grace, and not on some other, longer timeout.
+    assert 0.5 < result["detection_latency_sec"] < 10.0
+
+
 def test_same_topic_with_wrong_type_is_blocked(
     tmp_path: Path,
     telemetry_provenance: TelemetryProvenanceFixture,
@@ -532,8 +564,9 @@ def test_one_healthy_and_one_stale_publisher_passes_on_aggregate_traffic(
 ) -> None:
     """Aggregate health passes without claiming the stale producer is healthy."""
     healthy = _start_pose_publisher(publishers, ros_env)
-    stale = _start_pose_publisher(publishers, ros_env, silent_after_sec=0.7)
     _await_publisher_start(healthy, ros_env)
+    # Goes silent early in the guard's two-second qualification.
+    stale = _start_pose_publisher(publishers, ros_env, silent_after_guard_sec=0.5)
     assert stale.poll() is None
 
     outcome = _run_guard(tmp_path, telemetry_provenance, ros_env)
@@ -552,8 +585,8 @@ def test_all_publishers_stale_blocks_aggregate_topic(
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
 ) -> None:
-    first = _start_pose_publisher(publishers, ros_env, silent_after_sec=0.7)
-    second = _start_pose_publisher(publishers, ros_env, silent_after_sec=0.7)
+    first = _start_pose_publisher(publishers, ros_env, silent_after_guard_sec=0.5)
+    second = _start_pose_publisher(publishers, ros_env, silent_after_guard_sec=0.5)
     _await_publisher_start(first, ros_env)
     assert second.poll() is None
 
@@ -573,9 +606,9 @@ def test_one_publisher_disappears_but_aggregate_traffic_remains_healthy(
     publishers: list[subprocess.Popen[str]],
 ) -> None:
     healthy = _start_pose_publisher(publishers, ros_env)
-    disappearing = _start_pose_publisher(publishers, ros_env, duration_sec=0.8)
     _await_publisher_start(healthy, ros_env)
-    assert disappearing.poll() is None
+    # Leaves the graph early in the guard's two-second qualification.
+    disappearing = _start_pose_publisher(publishers, ros_env, exit_after_guard_sec=0.5)
 
     outcome = _run_guard(tmp_path, telemetry_provenance, ros_env)
 
@@ -584,6 +617,7 @@ def test_one_publisher_disappears_but_aggregate_traffic_remains_healthy(
     assert outcome.result["status"] == "passed"
     assert outcome.result["publisher_semantics"] == "aggregate_topic"
     assert outcome.result["structural"]["publisher_count"] == 1
+    assert disappearing.wait(timeout=_PATIENCE_SEC) == 0
     assert outcome.dependent_marker.exists()
 
 
@@ -737,11 +771,7 @@ def test_repeated_launches_with_active_dds_threads_do_not_hang(
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
 ) -> None:
-    publisher = _start_pose_publisher(
-        publishers,
-        ros_env,
-        duration_sec=15.0,
-    )
+    publisher = _start_pose_publisher(publishers, ros_env)
     _await_publisher_start(publisher, ros_env)
 
     run_ids: set[str] = set()
