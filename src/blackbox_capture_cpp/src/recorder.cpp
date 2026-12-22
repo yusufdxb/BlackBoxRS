@@ -414,7 +414,12 @@ public:
     publish_status();
     try {
       const std::string final_status = status_json();
-      RCLCPP_INFO(node_.get_logger(), "FINAL_STATUS %s", final_status.c_str());
+      if (clean) {
+        RCLCPP_INFO(node_.get_logger(), "FINAL_STATUS %s", final_status.c_str());
+      } else {
+        // Loss during the drain has no HEALTH_STATUS line; this is its only one.
+        RCLCPP_ERROR(node_.get_logger(), "FINAL_STATUS %s", final_status.c_str());
+      }
     } catch (...) {
       status_publish_failures_.fetch_add(1U, std::memory_order_relaxed);
     }

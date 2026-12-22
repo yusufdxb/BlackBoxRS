@@ -20,3 +20,5 @@
   in `trigger_intent_lost`. `capture.json` has a new field, `cutoff_triggers`.
   Stopping can take longer on a disk slower than about 100 ms per write; see
   "Stop time on a slow disk" in `docs/native_capture_failure_model.md`.
+- Native capture: `FINAL_STATUS` is logged as an error when the stop was not
+  clean. It was always logged as info, also when tier 0 messages were lost.

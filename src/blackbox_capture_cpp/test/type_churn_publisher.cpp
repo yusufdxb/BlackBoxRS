@@ -40,7 +40,7 @@ int publish_when_matched(
   const MessageT & message)
 {
   auto publisher = node->create_publisher<MessageT>(topic, rclcpp::QoS(10).reliable());
-  const auto match_deadline = std::chrono::steady_clock::now() + 5s;
+  const auto match_deadline = std::chrono::steady_clock::now() + 50s;
   while (rclcpp::ok() && publisher->get_subscription_count() == 0U &&
     std::chrono::steady_clock::now() < match_deadline)
   {

@@ -64,6 +64,10 @@ namespace
 
 using namespace std::chrono_literals;
 
+// Upper limit for loops that end on a condition. Reaching it is a failure, so it
+// can be long: it costs no time when the condition holds.
+constexpr std::chrono::milliseconds kPatience = 60s;
+
 struct CapturedRateStatus
 {
   std::string message;
@@ -74,8 +78,15 @@ std::mutex g_rate_status_log_mutex;
 std::vector<CapturedRateStatus> g_rate_status_logs;
 std::atomic<unsigned int> g_health_status_lines{0U};
 
+struct StatusLine
+{
+  int severity;
+  std::string message;
+};
+std::vector<StatusLine> g_status_lines;
+
 void capture_rate_status_log(
-  const rcutils_log_location_t *, int, const char *, rcutils_time_point_value_t,
+  const rcutils_log_location_t *, int severity, const char *, rcutils_time_point_value_t,
   const char * format, va_list * arguments)
 {
   std::array<char, 65536> buffer{};
@@ -87,6 +98,10 @@ void capture_rate_status_log(
     return;
   }
   const std::string message(buffer.data(), static_cast<std::size_t>(length));
+  if (message.rfind("HEALTH_STATUS ", 0U) == 0U || message.rfind("FINAL_STATUS ", 0U) == 0U) {
+    std::lock_guard<std::mutex> lock(g_rate_status_log_mutex);
+    g_status_lines.push_back(StatusLine{severity, message});
+  }
   if (message.rfind("HEALTH_STATUS ", 0U) == 0U) {
     g_health_status_lines.fetch_add(1U);
   }
@@ -105,10 +120,18 @@ public:
   {
     std::lock_guard<std::mutex> lock(g_rate_status_log_mutex);
     g_rate_status_logs.clear();
+    g_status_lines.clear();
+    g_health_status_lines.store(0U);
     rcutils_logging_set_output_handler(capture_rate_status_log);
   }
 
   ~ScopedRateStatusLogCapture() {rcutils_logging_set_output_handler(previous_);}
+
+  std::vector<StatusLine> status_lines() const
+  {
+    std::lock_guard<std::mutex> lock(g_rate_status_log_mutex);
+    return g_status_lines;
+  }
 
   std::vector<CapturedRateStatus> snapshot() const
   {
@@ -337,7 +360,7 @@ ChildProcessResult run_type_churn_publisher(
     return result;
   }
 
-  const auto deadline = std::chrono::steady_clock::now() + 7s;
+  const auto deadline = std::chrono::steady_clock::now() + kPatience;
   while (std::chrono::steady_clock::now() < deadline) {
     const pid_t waited = ::waitpid(process_id, &result.wait_status, WNOHANG);
     if (waited == process_id) {
@@ -397,7 +420,7 @@ TEST_F(RecorderNodeTest, GracefulDrainPublishesAuthoritativeStoppedState)
   options.parameter_overrides(minimal_parameters(directory.path()));
   auto node = std::make_shared<RecorderNode>(options);
 
-  EXPECT_TRUE(node->drain_and_stop(2s));
+  EXPECT_TRUE(node->drain_and_stop(kPatience));
   const std::string status = node->status_json();
   EXPECT_NE(status.find("\"state\":\"STOPPED_CLEAN\""), std::string::npos);
   EXPECT_NE(status.find("\"durable\":"), std::string::npos);
@@ -424,12 +447,13 @@ TEST_F(RecorderNodeTest, RuntimeStorageFailureStopsAdmissionAndForcesIncompleteD
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
 
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  const auto deadline = std::chrono::steady_clock::now() + kPatience;
   std::string status;
   do {
     executor.spin_some();
     status = node->status_json();
-    if (status.find("\"writer_faulted\":true") != std::string::npos) {
+    // The state is latched last, after admission closed and the fault flag.
+    if (status.find("\"state\":\"STORAGE_FAULT\"") != std::string::npos) {
       break;
     }
     std::this_thread::sleep_for(10ms);
@@ -440,7 +464,7 @@ TEST_F(RecorderNodeTest, RuntimeStorageFailureStopsAdmissionAndForcesIncompleteD
   EXPECT_NE(status.find("\"writer_faulted\":true"), std::string::npos);
   EXPECT_NE(status.find("\"writer_alive\":true"), std::string::npos);
   executor.remove_node(node);
-  EXPECT_FALSE(node->drain_and_stop(2s));
+  EXPECT_FALSE(node->drain_and_stop(kPatience));
   status = node->status_json();
   EXPECT_NE(status.find("\"state\":\"STOPPED_INCOMPLETE\""), std::string::npos);
   EXPECT_NE(status.find("\"writer_alive\":false"), std::string::npos);
@@ -461,7 +485,7 @@ TEST_F(RecorderNodeTest, CallbackBeginningAfterStopIsSequencedAndAccounted)
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(publisher_node);
   executor.add_node(recorder);
-  const auto discovery_deadline = std::chrono::steady_clock::now() + 2s;
+  const auto discovery_deadline = std::chrono::steady_clock::now() + kPatience;
   while (publisher->get_subscription_count() == 0U &&
     std::chrono::steady_clock::now() < discovery_deadline)
   {
@@ -484,7 +508,7 @@ TEST_F(RecorderNodeTest, CallbackBeginningAfterStopIsSequencedAndAccounted)
     "\"topic\":\"/cutoff_test\",\"reason\":" +
     std::to_string(static_cast<uint16_t>(DropReason::kShutdownCutoff)) +
     ",\"count\":1";
-  const auto callback_deadline = std::chrono::steady_clock::now() + 2s;
+  const auto callback_deadline = std::chrono::steady_clock::now() + kPatience;
   do {
     executor.spin_some();
     after = recorder->status_json();
@@ -502,7 +526,7 @@ TEST_F(RecorderNodeTest, CallbackBeginningAfterStopIsSequencedAndAccounted)
 
   executor.remove_node(recorder);
   executor.remove_node(publisher_node);
-  ASSERT_TRUE(recorder->drain_and_stop(2s));
+  ASSERT_TRUE(recorder->drain_and_stop(kPatience));
   const std::string final_status = recorder->status_json();
   EXPECT_NE(final_status.find(cutoff_drop), std::string::npos);
   EXPECT_EQ(json_last_uint(final_status, "last_sequence"), json_uint(final_status, "received"));
@@ -532,7 +556,7 @@ TEST_F(RecorderNodeTest, PeriodicRateStatusReportsExactCallbackCountsOffTheInges
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(publisher_node);
   executor.add_node(recorder);
-  const auto discovery_deadline = std::chrono::steady_clock::now() + 2s;
+  const auto discovery_deadline = std::chrono::steady_clock::now() + kPatience;
   while (publisher->get_subscription_count() == 0U &&
     std::chrono::steady_clock::now() < discovery_deadline)
   {
@@ -550,7 +574,7 @@ TEST_F(RecorderNodeTest, PeriodicRateStatusReportsExactCallbackCountsOffTheInges
 
   uint64_t reported = 0U;
   std::vector<CapturedRateStatus> logs;
-  const auto report_deadline = std::chrono::steady_clock::now() + 2s;
+  const auto report_deadline = std::chrono::steady_clock::now() + kPatience;
   while (reported < kMessages && std::chrono::steady_clock::now() < report_deadline) {
     executor.spin_some();
     std::this_thread::sleep_for(10ms);
@@ -592,7 +616,7 @@ TEST_F(RecorderNodeTest, PeriodicRateStatusReportsExactCallbackCountsOffTheInges
 
   executor.remove_node(recorder);
   executor.remove_node(publisher_node);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
   EXPECT_NE(recorder->status_json().find("\"rate_status_alive\":false"), std::string::npos);
 }
 
@@ -609,7 +633,7 @@ TEST_F(RecorderNodeTest, PeriodicRateStatusEmitsHeartbeatWithoutTopicArrivals)
   auto recorder = std::make_shared<RecorderNode>(options);
 
   std::vector<CapturedRateStatus> logs;
-  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  const auto deadline = std::chrono::steady_clock::now() + kPatience;
   while (logs.empty() && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(10ms);
     logs = capture.snapshot();
@@ -627,7 +651,7 @@ TEST_F(RecorderNodeTest, PeriodicRateStatusEmitsHeartbeatWithoutTopicArrivals)
   EXPECT_EQ(json_uint(logs.front().message, "subscription_failures"), 0U);
   EXPECT_EQ(json_uint(logs.front().message, "ambiguous_topic_types"), 0U);
   EXPECT_NE(logs.front().message.find("\"topics\":[]"), std::string::npos);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
 }
 
 TEST_F(RecorderNodeTest, DedicatedRatePipeReaderLossDoesNotTerminateRecorder)
@@ -650,7 +674,7 @@ TEST_F(RecorderNodeTest, DedicatedRatePipeReaderLossDoesNotTerminateRecorder)
 
   std::string received;
   std::array<char, 4096> buffer{};
-  const auto heartbeat_deadline = std::chrono::steady_clock::now() + 1s;
+  const auto heartbeat_deadline = std::chrono::steady_clock::now() + kPatience;
   while (received.find('\n') == std::string::npos &&
     std::chrono::steady_clock::now() < heartbeat_deadline)
   {
@@ -666,7 +690,7 @@ TEST_F(RecorderNodeTest, DedicatedRatePipeReaderLossDoesNotTerminateRecorder)
   reader.close();
 
   std::string status;
-  const auto failure_deadline = std::chrono::steady_clock::now() + 1s;
+  const auto failure_deadline = std::chrono::steady_clock::now() + kPatience;
   do {
     status = recorder->status_json();
     if (status.find("\"rate_status_alive\":false") != std::string::npos) {
@@ -674,10 +698,12 @@ TEST_F(RecorderNodeTest, DedicatedRatePipeReaderLossDoesNotTerminateRecorder)
     }
     std::this_thread::sleep_for(5ms);
   } while (std::chrono::steady_clock::now() < failure_deadline);
+  // The counter is set before the flag but read before it: read both again.
+  status = recorder->status_json();
 
   EXPECT_NE(status.find("\"rate_status_alive\":false"), std::string::npos);
   EXPECT_EQ(json_uint(status, "rate_status_failures"), 1U);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
   EXPECT_NE(recorder->status_json().find("\"state\":\"STOPPED_CLEAN\""), std::string::npos);
 }
 
@@ -710,7 +736,7 @@ TEST_F(RecorderNodeTest, RateStatusReportsDiscoverAllCoverageTruncation)
   executor.add_node(publisher_node);
   executor.add_node(recorder);
   std::string incomplete_status;
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  const auto deadline = std::chrono::steady_clock::now() + kPatience;
   while (incomplete_status.empty() && std::chrono::steady_clock::now() < deadline) {
     executor.spin_some();
     for (const CapturedRateStatus & log : capture.snapshot()) {
@@ -734,7 +760,7 @@ TEST_F(RecorderNodeTest, RateStatusReportsDiscoverAllCoverageTruncation)
 
   executor.remove_node(recorder);
   executor.remove_node(publisher_node);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
 }
 
 TEST_F(RecorderNodeTest, OversizedArrivalsStillSatisfyHeartbeatAtCallbackReceipt)
@@ -745,7 +771,15 @@ TEST_F(RecorderNodeTest, OversizedArrivalsStillSatisfyHeartbeatAtCallbackReceipt
   auto parameters = minimal_parameters(directory.path());
   parameters.emplace_back("capture.topics", std::vector<std::string>{"/oversize_test"});
   parameters.emplace_back("capture.discovery_period_ms", 10);
-  parameters.emplace_back("trigger.dead_topic_timeout_sec", 0.3);
+  // No other trigger may open an incident, so the buffer cannot fill up.
+  parameters.emplace_back("trigger.dead_topic_timeout_sec", 3.0);
+  for (auto & parameter : parameters) {
+    if (parameter.get_name() == "buffer.event_capacity" ||
+      parameter.get_name() == "buffer.payload_block_count")
+    {
+      parameter = rclcpp::Parameter(parameter.get_name(), 4096);
+    }
+  }
   rclcpp::NodeOptions options;
   options.parameter_overrides(parameters);
   auto recorder = std::make_shared<RecorderNode>(options);
@@ -753,7 +787,7 @@ TEST_F(RecorderNodeTest, OversizedArrivalsStillSatisfyHeartbeatAtCallbackReceipt
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(publisher_node);
   executor.add_node(recorder);
-  const auto discovery_deadline = std::chrono::steady_clock::now() + 2s;
+  const auto discovery_deadline = std::chrono::steady_clock::now() + kPatience;
   while (publisher->get_subscription_count() == 0U &&
     std::chrono::steady_clock::now() < discovery_deadline)
   {
@@ -764,20 +798,27 @@ TEST_F(RecorderNodeTest, OversizedArrivalsStillSatisfyHeartbeatAtCallbackReceipt
 
   std_msgs::msg::String message;
   message.data.assign(2048U, 'x');
-  const auto publish_deadline = std::chrono::steady_clock::now() + 800ms;
-  while (std::chrono::steady_clock::now() < publish_deadline) {
+  // Longer than the timeout, with every gap shorter than it.
+  const auto start = std::chrono::steady_clock::now();
+  auto last = start;
+  std::chrono::steady_clock::duration longest_gap{0};
+  while (last - start < 4s) {
     publisher->publish(message);
     executor.spin_some();
     std::this_thread::sleep_for(10ms);
+    const auto now = std::chrono::steady_clock::now();
+    longest_gap = std::max(longest_gap, now - last);
+    last = now;
   }
+  ASSERT_LT(longest_gap, 3s) << "the machine stalled, the topic really was silent";
   const std::string status = recorder->status_json();
   EXPECT_NE(status.find("\"reason\":3"), std::string::npos);
 
   executor.remove_node(recorder);
   executor.remove_node(publisher_node);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
-  for (const auto & entry : std::filesystem::directory_iterator(directory.path())) {
-    EXPECT_NE(entry.path().filename().string().rfind("incident_", 0U), 0U);
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(directory.path())) {
+    EXPECT_NE(entry.path().filename().string().rfind("incident_", 0U), 0U) << entry.path();
   }
 }
 
@@ -799,7 +840,7 @@ TEST_F(RecorderNodeTest, OversizedCriticalTopicAlertsOnceAMinute)
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(publisher_node);
   executor.add_node(recorder);
-  const auto discovery_deadline = std::chrono::steady_clock::now() + 2s;
+  const auto discovery_deadline = std::chrono::steady_clock::now() + kPatience;
   while (publisher->get_subscription_count() == 0U &&
     std::chrono::steady_clock::now() < discovery_deadline)
   {
@@ -808,39 +849,32 @@ TEST_F(RecorderNodeTest, OversizedCriticalTopicAlertsOnceAMinute)
   }
   ASSERT_GT(publisher->get_subscription_count(), 0U);
 
-  // Messages 300 ms apart: each is its own episode, the state recovers between.
-  g_health_status_lines.store(0U);
-  bool recovered = false;
+  // Each loss is its own episode: wait for it, then for the state to recover.
+  // The tick that restores NORMAL has sent any pending alert before.
   {
     ScopedRateStatusLogCapture capture;
     std_msgs::msg::String message;
     message.data.assign(2048U, 'x');
-    for (int index = 0; index < 5; ++index) {
+    const auto spin_until = [&](const std::string & text) {
+        const auto deadline = std::chrono::steady_clock::now() + kPatience;
+        while (recorder->status_json().find(text) == std::string::npos) {
+          ASSERT_LT(std::chrono::steady_clock::now(), deadline) << text;
+          executor.spin_some();
+          std::this_thread::sleep_for(1ms);
+        }
+      };
+    for (int index = 1; index <= 5; ++index) {
       publisher->publish(message);
-      const auto until = std::chrono::steady_clock::now() + 300ms;
-      while (std::chrono::steady_clock::now() < until) {
-        executor.spin_some();
-        std::this_thread::sleep_for(5ms);
-      }
-      recovered = recovered ||
-        recorder->status_json().find("\"state\":\"NORMAL\"") != std::string::npos;
+      spin_until("\"critical_dropped\":" + std::to_string(index) + ",");
+      spin_until("\"state\":\"NORMAL\"");
     }
+    EXPECT_EQ(g_health_status_lines.load(), 1U);
   }
-  EXPECT_TRUE(recovered);
   EXPECT_EQ(json_uint(recorder->status_json(), "critical_dropped"), 5U);
-  EXPECT_EQ(g_health_status_lines.load(), 1U);
   executor.remove_node(recorder);
   executor.remove_node(publisher_node);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
 }
-
-struct PressureResult
-{
-  std::string worst_status;
-  std::string final_status;
-  bool saw_shedding{false};
-  bool loss_without_shedding{false};
-};
 
 // Every tier 0 loss the per-topic ledger holds, whatever the reason.
 uint64_t ledger_drops(const std::string & status, const std::string & topic)
@@ -855,12 +889,21 @@ uint64_t ledger_drops(const std::string & status, const std::string & topic)
   return total;
 }
 
+struct PressureCase
+{
+  std::string critical_topic;
+  // Called after every round with the current status; true ends the pressure.
+  std::function<bool(const std::string &)> done;
+  std::chrono::milliseconds drain{0};
+  int write_delay_ms{40};
+  int64_t fail_after_bytes{-1};
+};
+
 // 1 MB messages on one topic and small ones on another, with a slow writer.
-// 16 MB of payload blocks fill long before the 4096 descriptors do.
-PressureResult run_large_payload_pressure(
-  const std::filesystem::path & directory, const std::string & critical_topic,
-  int64_t fail_after_bytes = -1, bool stop_at_first_critical_loss = false,
-  std::chrono::milliseconds drain = 3s)
+// 16 MB of payload blocks fill long before the 4096 descriptors do. Returns the
+// final status. With the large topic on tier 0 only a loss raises a trigger.
+std::string run_large_payload_pressure(
+  const std::filesystem::path & directory, const PressureCase & pressure)
 {
   auto publisher_node = std::make_shared<rclcpp::Node>("pressure_test_publisher");
   auto image = publisher_node->create_publisher<std_msgs::msg::String>("/pressure_image", 10);
@@ -880,18 +923,21 @@ PressureResult run_large_payload_pressure(
     } else if (parameter.get_name() == "storage.retention_max_bytes") {
       parameter = rclcpp::Parameter("storage.retention_max_bytes", 268435456);
     } else if (parameter.get_name() == "storage.segment_max_duration_sec") {
-      parameter = rclcpp::Parameter("storage.segment_max_duration_sec", 5.0);
+      parameter = rclcpp::Parameter("storage.segment_max_duration_sec", 600.0);
     }
   }
   parameters.emplace_back(
     "capture.topics", std::vector<std::string>{"/pressure_image", "/pressure_cmd"});
   parameters.emplace_back(
-    "capture.priority_tier_0", std::vector<std::string>{critical_topic});
+    "capture.priority_tier_0", std::vector<std::string>{pressure.critical_topic});
   parameters.emplace_back("capture.discovery_period_ms", 10);
-  // When stopping at the first loss, about 16 MB are queued ahead of the trigger.
+  parameters.emplace_back("trigger.dead_topic_timeout_sec", 600.0);
+  parameters.emplace_back("storage.failure_injection_delay_ms", pressure.write_delay_ms);
+  if (pressure.critical_topic == "/pressure_image") {
+    parameters.emplace_back("buffer.high_watermark_ratio", 0.999);
+  }
   parameters.emplace_back(
-    "storage.failure_injection_delay_ms", stop_at_first_critical_loss ? 100 : 40);
-  parameters.emplace_back("storage.failure_injection_fail_after_bytes", fail_after_bytes);
+    "storage.failure_injection_fail_after_bytes", pressure.fail_after_bytes);
   rclcpp::NodeOptions options;
   options.parameter_overrides(parameters);
   auto recorder = std::make_shared<RecorderNode>(options);
@@ -899,7 +945,7 @@ PressureResult run_large_payload_pressure(
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(publisher_node);
   executor.add_node(recorder);
-  const auto discovery_deadline = std::chrono::steady_clock::now() + 5s;
+  const auto discovery_deadline = std::chrono::steady_clock::now() + kPatience;
   while ((image->get_subscription_count() == 0U || command->get_subscription_count() == 0U) &&
     std::chrono::steady_clock::now() < discovery_deadline)
   {
@@ -909,34 +955,29 @@ PressureResult run_large_payload_pressure(
   EXPECT_GT(image->get_subscription_count(), 0U);
   EXPECT_GT(command->get_subscription_count(), 0U);
 
-  PressureResult result;
   std_msgs::msg::String large;
   large.data.assign(1048576U, 'x');
   std_msgs::msg::String small;
   small.data.assign(48U, 'c');
-  const auto deadline = std::chrono::steady_clock::now() + 3s;
-  while (std::chrono::steady_clock::now() < deadline) {
+  const auto deadline = std::chrono::steady_clock::now() + kPatience;
+  bool done = false;
+  while (!done && std::chrono::steady_clock::now() < deadline) {
     image->publish(large);
     command->publish(small);
     executor.spin_some();
-    result.worst_status = recorder->status_json();
-    const bool shedding =
-      result.worst_status.find("\"state\":\"SHEDDING\"") != std::string::npos;
-    result.saw_shedding = result.saw_shedding || shedding;
-    result.loss_without_shedding = result.loss_without_shedding ||
-      (!shedding && json_uint(result.worst_status, "critical_dropped") > 0U);
-    if (stop_at_first_critical_loss &&
-      json_uint(result.worst_status, "critical_dropped") > 0U)
-    {
-      break;
-    }
+    done = pressure.done(recorder->status_json());
     std::this_thread::sleep_for(5ms);
   }
+  EXPECT_TRUE(done) << recorder->status_json();
   executor.remove_node(recorder);
   executor.remove_node(publisher_node);
-  (void)recorder->drain_and_stop(drain);
-  result.final_status = recorder->status_json();
-  return result;
+  (void)recorder->drain_and_stop(pressure.drain);
+  return recorder->status_json();
+}
+
+bool critical_loss(const std::string & status)
+{
+  return json_uint(status, "critical_dropped") > 0U;
 }
 
 std::string reason_field(DropReason reason)
@@ -947,71 +988,128 @@ std::string reason_field(DropReason reason)
 TEST_F(RecorderNodeTest, LargePayloadsAreShedBeforeTheyCostCriticalMessages)
 {
   TestDirectory directory;
-  const PressureResult result = run_large_payload_pressure(directory.path(), "/pressure_cmd");
-  EXPECT_TRUE(result.saw_shedding);
-  EXPECT_NE(
-    result.worst_status.find(reason_field(DropReason::kLowPriorityShed)), std::string::npos)
-    << "the scenario produced no payload pressure: " << result.worst_status;
-  EXPECT_EQ(
-    result.worst_status.find(reason_field(DropReason::kPayloadExhausted)), std::string::npos)
-    << result.worst_status;
-  EXPECT_EQ(json_uint(result.worst_status, "critical_dropped"), 0U);
+  std::string worst;
+  unsigned int rounds_after_shedding = 0U;
+  bool saw_shedding = false;
+  PressureCase pressure;
+  pressure.critical_topic = "/pressure_cmd";
+  pressure.done = [&](const std::string & status) {
+      worst = status;
+      saw_shedding = saw_shedding ||
+        status.find("\"state\":\"SHEDDING\"") != std::string::npos;
+      if (status.find(reason_field(DropReason::kLowPriorityShed)) != std::string::npos) {
+        ++rounds_after_shedding;
+      }
+      return rounds_after_shedding == 100U;
+    };
+  const std::string final_status = run_large_payload_pressure(directory.path(), pressure);
+  EXPECT_TRUE(saw_shedding);
+  EXPECT_EQ(worst.find(reason_field(DropReason::kPayloadExhausted)), std::string::npos) << worst;
+  EXPECT_EQ(json_uint(worst, "critical_dropped"), 0U);
   // Far from descriptor exhaustion, so queue depth alone would not have acted.
-  EXPECT_LT(json_uint(result.worst_status, "queue_peak"), 4096U * 8U / 10U);
-  // The backlog outlives the drain deadline: that loss is tier 0 loss too.
-  EXPECT_NE(
-    result.final_status.find(reason_field(DropReason::kShutdownCutoff)), std::string::npos);
-  EXPECT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  EXPECT_LT(json_uint(worst, "queue_peak"), 4096U * 8U / 10U);
+  // Without drain time the backlog is cut off: that loss is tier 0 loss too.
+  EXPECT_NE(final_status.find(reason_field(DropReason::kShutdownCutoff)), std::string::npos);
+  EXPECT_GT(json_uint(final_status, "critical_dropped"), 0U);
   EXPECT_EQ(
-    json_uint(result.final_status, "critical_dropped"),
-    ledger_drops(result.final_status, "/pressure_cmd"));
+    json_uint(final_status, "critical_dropped"), ledger_drops(final_status, "/pressure_cmd"));
 }
 
-TEST_F(RecorderNodeTest, StorageFaultCountsAndReportsCriticalLoss)
+TEST_F(RecorderNodeTest, StorageFaultWhileRunningAnnouncesCriticalLoss)
 {
   TestDirectory directory;
-  g_health_status_lines.store(0U);
-  PressureResult result;
-  {
-    ScopedRateStatusLogCapture capture;
-    result = run_large_payload_pressure(directory.path(), "/pressure_cmd", 4194304);
-  }
-  EXPECT_NE(
-    result.final_status.find(reason_field(DropReason::kStorageFault)), std::string::npos);
-  EXPECT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  PressureCase pressure;
+  pressure.critical_topic = "/pressure_cmd";
+  pressure.fail_after_bytes = 4194304;
+  // Keep running until both are announced; the trigger tick sends the second.
+  pressure.done = [](const std::string &) {return g_health_status_lines.load() >= 2U;};
+  ScopedRateStatusLogCapture capture;
+  const std::string final_status = run_large_payload_pressure(directory.path(), pressure);
+  EXPECT_NE(final_status.find(reason_field(DropReason::kStorageFault)), std::string::npos);
+  EXPECT_GT(json_uint(final_status, "critical_dropped"), 0U);
   EXPECT_EQ(
-    json_uint(result.final_status, "critical_dropped"),
-    ledger_drops(result.final_status, "/pressure_cmd"));
-  // One line for the fault, one for the tier 0 loss that follows it.
-  EXPECT_EQ(g_health_status_lines.load(), 2U);
+    json_uint(final_status, "critical_dropped"), ledger_drops(final_status, "/pressure_cmd"));
+  const std::vector<StatusLine> lines = capture.status_lines();
+  ASSERT_EQ(lines.size(), 3U);  // The fault, the tier 0 loss, the final status.
+  EXPECT_NE(lines[0].message.find("\"state\":\"STORAGE_FAULT\""), std::string::npos);
+  EXPECT_TRUE(critical_loss(lines[1].message)) << lines[1].message;
+  EXPECT_EQ(lines[2].message.rfind("FINAL_STATUS ", 0U), 0U);
+}
+
+TEST_F(RecorderNodeTest, StorageFaultDuringTheDrainAnnouncesCriticalLossAtTheEnd)
+{
+  TestDirectory directory;
+  PressureCase pressure;
+  pressure.critical_topic = "/pressure_cmd";
+  // Stop with 13 MB queued and time to drain; the disk fails 8 MB into it. The
+  // trigger tick no longer runs then, so the final status must carry the loss.
+  pressure.fail_after_bytes = 8388608;
+  pressure.write_delay_ms = 200;
+  pressure.drain = kPatience;
+  pressure.done = [](const std::string & status) {
+      EXPECT_NE(status.find("\"writer_faulted\":false"), std::string::npos);
+      return status.find(reason_field(DropReason::kLowPriorityShed)) != std::string::npos;
+    };
+  ScopedRateStatusLogCapture capture;
+  const std::string final_status = run_large_payload_pressure(directory.path(), pressure);
+  EXPECT_GT(json_uint(final_status, "critical_dropped"), 0U);
+  const std::vector<StatusLine> lines = capture.status_lines();
+  ASSERT_EQ(lines.size(), 2U);  // The fault, the final status.
+  EXPECT_NE(lines[0].message.find("\"state\":\"STORAGE_FAULT\""), std::string::npos);
+  EXPECT_EQ(lines[1].message.rfind("FINAL_STATUS ", 0U), 0U);
+  EXPECT_EQ(lines[1].severity, RCUTILS_LOG_SEVERITY_ERROR);
+  EXPECT_EQ(
+    json_uint(lines[1].message, "critical_dropped"),
+    ledger_drops(final_status, "/pressure_cmd"));
 }
 
 TEST_F(RecorderNodeTest, CriticalDropChangesStateAndRaisesATrigger)
 {
   TestDirectory directory;
+  uint64_t lost = 0U;
+  std::string previous_state;
+  PressureCase pressure;
   // The large topic itself is tier 0, so the reserve cannot save it.
-  const PressureResult result = run_large_payload_pressure(directory.path(), "/pressure_image");
-  EXPECT_TRUE(result.saw_shedding);
-  EXPECT_FALSE(result.loss_without_shedding);
-  EXPECT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  pressure.critical_topic = "/pressure_image";
+  pressure.done = [&](const std::string & status) {
+      const std::string field = "\"state\":\"";
+      const std::size_t at = status.find(field) + field.size();
+      const std::string state = status.substr(at, status.find('"', at) - at);
+      const uint64_t now_lost = json_uint(status, "critical_dropped");
+      if (now_lost > lost) {
+        // Ticks run before callbacks, so none can have cleared this loss yet.
+        EXPECT_EQ(state, "SHEDDING") << status;
+      }
+      // Only a tick ends the loss state, and it goes to NORMAL.
+      EXPECT_FALSE(previous_state == "SHEDDING" && state == "HIGH_WATERMARK") << status;
+      lost = now_lost;
+      previous_state = state;
+      return lost >= 50U;
+    };
+  const std::string final_status = run_large_payload_pressure(directory.path(), pressure);
+  EXPECT_GE(json_uint(final_status, "critical_dropped"), 50U);
   bool incident = false;
   for (const auto & entry : std::filesystem::recursive_directory_iterator(directory.path())) {
     incident = incident || entry.path().filename().string().rfind("incident_", 0U) == 0U;
   }
-  EXPECT_TRUE(incident) << result.final_status;
+  EXPECT_TRUE(incident) << final_status;
 }
 
 TEST_F(RecorderNodeTest, TriggerBehindTheBacklogStillGetsItsIncidentAtShutdown)
 {
   TestDirectory directory;
-  // No drain time: the writer can never reach the trigger by itself.
-  const PressureResult result =
-    run_large_payload_pressure(directory.path(), "/pressure_image", -1, true, 0s);
-  ASSERT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  // About 16 MB are queued ahead of the trigger and there is no drain time, so
+  // the writer can never reach it by itself.
+  PressureCase pressure;
+  pressure.critical_topic = "/pressure_image";
+  pressure.write_delay_ms = 100;
+  pressure.done = critical_loss;
+  const std::string final_status = run_large_payload_pressure(directory.path(), pressure);
+  ASSERT_GT(json_uint(final_status, "critical_dropped"), 0U);
   EXPECT_NE(
-    result.final_status.find(reason_field(DropReason::kShutdownCutoff)), std::string::npos)
+    final_status.find(reason_field(DropReason::kShutdownCutoff)), std::string::npos)
     << "nothing was cut off, so the case was not exercised";
-  EXPECT_NE(result.final_status.find("STOPPED_INCOMPLETE"), std::string::npos);
+  EXPECT_NE(final_status.find("STOPPED_INCOMPLETE"), std::string::npos);
   unsigned int manifests = 0U;
   for (const auto & entry : std::filesystem::recursive_directory_iterator(directory.path())) {
     if (entry.path().filename() == "capture.json" &&
@@ -1025,21 +1123,29 @@ TEST_F(RecorderNodeTest, TriggerBehindTheBacklogStillGetsItsIncidentAtShutdown)
       ++manifests;
     }
   }
-  EXPECT_EQ(manifests, 1U) << result.final_status;
-  EXPECT_EQ(json_uint(result.final_status, "trigger_intent_lost"), 0U);
-  EXPECT_EQ(json_uint(result.final_status, "incident_manifest_errors"), 0U);
+  EXPECT_EQ(manifests, 1U) << final_status;
+  EXPECT_EQ(json_uint(final_status, "trigger_intent_lost"), 0U);
+  EXPECT_EQ(json_uint(final_status, "incident_manifest_errors"), 0U);
 }
 
 TEST_F(RecorderNodeTest, TriggerThatCannotBeSavedIsReportedAsLost)
 {
   TestDirectory directory;
   // The disk fails at 8 MB, with the trigger still about 8 MB further back.
-  const PressureResult result =
-    run_large_payload_pressure(directory.path(), "/pressure_image", 8388608, true, 60s);
-  ASSERT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
-  EXPECT_NE(result.final_status.find("STOPPED_INCOMPLETE"), std::string::npos);
-  EXPECT_NE(result.final_status.find("\"writer_faulted\":true"), std::string::npos);
-  EXPECT_GT(json_uint(result.final_status, "trigger_intent_lost"), 0U) << result.final_status;
+  PressureCase pressure;
+  pressure.critical_topic = "/pressure_image";
+  pressure.write_delay_ms = 200;
+  pressure.fail_after_bytes = 8388608;
+  pressure.drain = kPatience;
+  pressure.done = [](const std::string & status) {
+      EXPECT_NE(status.find("\"writer_faulted\":false"), std::string::npos);
+      return critical_loss(status);
+    };
+  const std::string final_status = run_large_payload_pressure(directory.path(), pressure);
+  ASSERT_GT(json_uint(final_status, "critical_dropped"), 0U);
+  EXPECT_NE(final_status.find("STOPPED_INCOMPLETE"), std::string::npos);
+  EXPECT_NE(final_status.find("\"writer_faulted\":true"), std::string::npos);
+  EXPECT_EQ(json_uint(final_status, "trigger_intent_lost"), 1U) << final_status;
 }
 
 // A recorder and a publisher on one executor, for shutdown and crash cases.
@@ -1063,7 +1169,9 @@ public:
       {"storage.retention_max_bytes", 268435456},
       {"storage.retention_max_segments", 64},
       {"storage.max_incidents", 8},
-      {"trigger.dead_topic_timeout_sec", 600.0}};
+      // Neither silence nor the buffer warning may add a trigger by itself.
+      {"trigger.dead_topic_timeout_sec", 600.0},
+      {"buffer.high_watermark_ratio", 0.999}};
     for (const auto & list : {common, overrides}) {
       for (const rclcpp::Parameter & parameter : list) {
         const auto same = std::find_if(
@@ -1091,7 +1199,7 @@ public:
 
   bool wait(const std::function<bool()> & condition, bool spin = true)
   {
-    const auto limit = std::chrono::steady_clock::now() + 60s;
+    const auto limit = std::chrono::steady_clock::now() + kPatience;
     while (!condition()) {
       if (std::chrono::steady_clock::now() > limit) {
         return false;
@@ -1111,13 +1219,26 @@ public:
     publisher_->publish(message);
   }
 
-  // Stops at the first tier 0 loss, before the next trigger tick can report it.
+  // One message above the size limit: a tier 0 loss without any backlog. Its
+  // alert is the first trigger. Returns with the incident open and the alert
+  // episode over, so that a later loss raises a second one.
+  void open_incident_by_oversized_message()
+  {
+    publish(3U * 1048576U);
+    EXPECT_TRUE(wait([this]() {return field("critical_dropped") == 1U;}));
+    EXPECT_TRUE(wait([this]() {return has_incident();}));
+    EXPECT_TRUE(
+      wait([this]() {return status().find("\"state\":\"NORMAL\"") != std::string::npos;}));
+  }
+
+  // Stops at the next tier 0 loss, before a trigger tick can report it.
   void publish_until_critical_loss(std::size_t bytes)
   {
+    const uint64_t before = field("critical_dropped");
     EXPECT_TRUE(
       wait(
-        [this, bytes]() {
-          if (field("critical_dropped") > 0U) {
+        [this, bytes, before]() {
+          if (field("critical_dropped") > before) {
             return true;
           }
           publish(bytes);
@@ -1183,15 +1304,13 @@ private:
   rclcpp::executors::SingleThreadedExecutor executor_;
 };
 
-const std::vector<std::string> kWithMissingTopic{"/cutoff", "/never_published"};
-
-// The missing topic opens an incident with a 4 s window, and ten messages follow
-// it. The backlog needs more than 8 s, so the writer is still inside it when the
-// window ends. The pending alert becomes a trigger at stop, after the window.
-// Returns the events on disk before the backlog.
+// An incident with a 4 s window is open and ten messages follow it. The backlog
+// needs more than 8 s, so the writer is still inside it when the window ends.
+// The second alert becomes a trigger at stop, after the window. Returns the
+// events on disk before the backlog.
 uint64_t fill_open_incident_past_its_window(CutoffRig & rig)
 {
-  EXPECT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
+  rig.open_incident_by_oversized_message();
   const auto window_end = std::chrono::steady_clock::now() + 4100ms;
   const uint64_t before = rig.field("committed");
   for (int index = 0; index < 10; ++index) {
@@ -1206,7 +1325,6 @@ uint64_t fill_open_incident_past_its_window(CutoffRig & rig)
 }
 
 const std::vector<rclcpp::Parameter> kOpenIncident{
-  {"capture.topics", kWithMissingTopic}, {"trigger.dead_topic_timeout_sec", 0.3},
   {"buffer.post_trigger_seconds", 4.0}, {"storage.failure_injection_delay_ms", 100}};
 
 TEST_F(RecorderNodeTest, LaterTriggerAtCutoffDoesNotCutTheOpenIncidentShort)
@@ -1239,20 +1357,19 @@ TEST_F(RecorderNodeTest, IncidentWithoutItsTailIsNotCalledComplete)
 
 TEST_F(RecorderNodeTest, TriggerJoiningAnIncidentAtCutoffIsNamedInItsManifest)
 {
-  CutoffRig rig({{"capture.topics", kWithMissingTopic},
-      {"trigger.dead_topic_timeout_sec", 0.3}, {"buffer.post_trigger_seconds", 600.0},
+  CutoffRig rig({{"buffer.post_trigger_seconds", 600.0},
       {"storage.failure_injection_delay_ms", 100}});
-  ASSERT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
+  rig.open_incident_by_oversized_message();
   rig.publish_until_critical_loss(1048576U);
   rig.stop(0ms);
 
   const std::vector<std::string> manifests = rig.manifests();
   ASSERT_EQ(manifests.size(), 1U) << rig.status();
-  // Code 6, payload exhausted, with its topic.
+  // Exactly the second alert: code 6, payload exhausted, with its topic.
   EXPECT_NE(
     manifests[0].find("\"cutoff_triggers\":[{\"sequence\":"), std::string::npos) << manifests[0];
   EXPECT_NE(manifests[0].find("\"record\":{\"code\":6,"), std::string::npos) << manifests[0];
-  EXPECT_NE(manifests[0].find("\"topic\":\"/cutoff\"}"), std::string::npos) << manifests[0];
+  EXPECT_NE(manifests[0].find("\"topic\":\"/cutoff\"}}],"), std::string::npos) << manifests[0];
   EXPECT_EQ(rig.field("trigger_intent_lost"), 0U);
 }
 
@@ -1264,28 +1381,29 @@ TEST_F(RecorderNodeTest, TriggersBeyondTheCutoffBudgetAreCounted)
   none.publish_until_critical_loss(1048576U);
   none.stop(0ms);
   EXPECT_TRUE(none.manifests().empty());
-  EXPECT_GE(none.field("trigger_intent_lost"), 1U) << none.status();
+  EXPECT_EQ(none.field("trigger_intent_lost"), 1U) << none.status();
 
-  // Two incidents wait. Opening the first takes at least three writes of 100 ms,
-  // which uses up the 200 ms budget, so the second one is counted.
-  CutoffRig some({{"capture.topics", kWithMissingTopic},
-      {"trigger.dead_topic_timeout_sec", 1.0}, {"buffer.post_trigger_seconds", 0.001},
-      {"shutdown.incident_budget_ms", 200}, {"storage.failure_injection_delay_ms", 100}});
+  // Two triggers wait: the loss, then the silence of the topic after it, 3 s
+  // later and outside the 1 ms window. Opening the first incident takes at least
+  // three writes of 100 ms and uses up the 200 ms budget.
+  CutoffRig some({{"trigger.dead_topic_timeout_sec", 3.0},
+      {"buffer.post_trigger_seconds", 0.001}, {"shutdown.incident_budget_ms", 200},
+      {"storage.failure_injection_delay_ms", 100}});
   some.publish_until_critical_loss(1048576U);
-  const auto both_queued = std::chrono::steady_clock::now() + 1500ms;
-  ASSERT_TRUE(some.wait([&]() {return std::chrono::steady_clock::now() > both_queued;}));
+  // Trigger ticks are due every 100 ms and run in these spins.
+  const auto silent = std::chrono::steady_clock::now() + 3200ms;
+  ASSERT_TRUE(some.wait([&]() {return std::chrono::steady_clock::now() > silent;}));
   some.stop(0ms);
   EXPECT_EQ(some.manifests().size(), 1U) << some.status();
-  EXPECT_GE(some.field("trigger_intent_lost"), 1U) << some.status();
+  EXPECT_EQ(some.field("trigger_intent_lost"), 1U) << some.status();
 }
 
 TEST_F(RecorderNodeTest, AlertAfterAWriterCrashIsCountedAsLost)
 {
   // The writer dies on its 8th message, with 16 MB of messages queued behind.
-  // The buffer warning is a trigger of its own. Fifteen messages fill 94 % of the
-  // buffer and the next is lost, so at 0.999 the loss alert is the only trigger.
-  CutoffRig rig({{"buffer.high_watermark_ratio", 0.999},
-      {"storage.failure_injection_delay_ms", 100},
+  // Fifteen messages fill 94 % of the buffer and the next one is lost, below the
+  // warning at 99.9 %, so the loss alert is the only trigger.
+  CutoffRig rig({{"storage.failure_injection_delay_ms", 100},
       {"storage.failure_injection_crash_after_messages", 8}});
   rig.publish_until_critical_loss(1048576U);
   // No spinning: no trigger tick runs, so the alert is still pending at stop.
@@ -1313,10 +1431,9 @@ TEST_F(RecorderNodeTest, CrashWhileOpeningAnIncidentCountsItsTrigger)
 
 TEST_F(RecorderNodeTest, CrashWithAnOpenIncidentCountsTheMissingManifest)
 {
-  CutoffRig rig({{"capture.topics", kWithMissingTopic},
-      {"trigger.dead_topic_timeout_sec", 0.3}, {"buffer.post_trigger_seconds", 600.0},
+  CutoffRig rig({{"buffer.post_trigger_seconds", 600.0},
       {"storage.failure_injection_crash_after_messages", 1}});
-  ASSERT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
+  rig.open_incident_by_oversized_message();
   rig.publish(200U);
   ASSERT_TRUE(
     rig.wait([&rig]() {return rig.status().find("\"writer_alive\":false") != std::string::npos;}));
@@ -1343,7 +1460,7 @@ TEST_F(RecorderNodeTest, PublisherTypeChangeGetsANewDurableTopicDefinition)
     << " wait_error=" << string_result.wait_error
     << " wait_status=" << string_result.wait_status
     << " timed_out=" << string_result.timed_out;
-  ASSERT_TRUE(wait_for_no_publishers(recorder, executor, 2s));
+  ASSERT_TRUE(wait_for_no_publishers(recorder, executor, kPatience));
 
   const auto graph_settle_deadline = std::chrono::steady_clock::now() + 100ms;
   while (std::chrono::steady_clock::now() < graph_settle_deadline) {
@@ -1362,7 +1479,7 @@ TEST_F(RecorderNodeTest, PublisherTypeChangeGetsANewDurableTopicDefinition)
   EXPECT_EQ(json_uint(status, "subscription_failures"), 0U);
 
   executor.remove_node(recorder);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
   const std::set<std::string> schemas = schema_names_for_topic(directory.path(), "/type_flip");
   EXPECT_NE(schemas.find("std_msgs/msg/String"), schemas.end());
   EXPECT_NE(schemas.find("std_msgs/msg/Int32"), schemas.end());
@@ -1387,7 +1504,7 @@ TEST_F(RecorderNodeTest, PublisherFanoutCannotOverflowBoundedQosMetadata)
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(recorder);
   executor.add_node(publisher_node);
-  const auto discovery_deadline = std::chrono::steady_clock::now() + 2s;
+  const auto discovery_deadline = std::chrono::steady_clock::now() + kPatience;
   while (publishers.front()->get_subscription_count() == 0U &&
     std::chrono::steady_clock::now() < discovery_deadline)
   {
@@ -1403,7 +1520,7 @@ TEST_F(RecorderNodeTest, PublisherFanoutCannotOverflowBoundedQosMetadata)
   executor.spin_some();
   executor.remove_node(publisher_node);
   executor.remove_node(recorder);
-  EXPECT_TRUE(recorder->drain_and_stop(2s));
+  EXPECT_TRUE(recorder->drain_and_stop(kPatience));
 }
 
 TEST_F(RecorderNodeTest, RejectsNegativeDurationBeforeStartingThreads)
@@ -1477,7 +1594,7 @@ TEST_F(RecorderNodeTest, PrunesOldSessionsBeforePublishingTheCurrentSession)
 
   EXPECT_FALSE(std::filesystem::exists(old_session));
   EXPECT_TRUE(std::filesystem::exists(directory.path() / "current_session.json"));
-  EXPECT_TRUE(node->drain_and_stop(2s));
+  EXPECT_TRUE(node->drain_and_stop(kPatience));
 }
 
 TEST_F(RecorderNodeTest, AcceptsGraduatedPriorityTiersAndTheLegacyAlias)
@@ -1496,7 +1613,7 @@ TEST_F(RecorderNodeTest, AcceptsGraduatedPriorityTiersAndTheLegacyAlias)
   EXPECT_EQ(
     node->get_parameter("capture.priority_tier_0").as_string_array().size(), 3U);
   EXPECT_EQ(node->get_parameter("capture.priority_tier_1").as_string_array().front(), "/tf");
-  EXPECT_TRUE(node->drain_and_stop(2s));
+  EXPECT_TRUE(node->drain_and_stop(kPatience));
 }
 
 TEST_F(RecorderNodeTest, ConcurrentStopCallersObserveTheSameFinalResult)
@@ -1513,13 +1630,13 @@ TEST_F(RecorderNodeTest, ConcurrentStopCallersObserveTheSameFinalResult)
       while (!start.load(std::memory_order_acquire)) {
         std::this_thread::yield();
       }
-      first_result = node->drain_and_stop(2s);
+      first_result = node->drain_and_stop(kPatience);
     });
   std::thread second([&]() {
       while (!start.load(std::memory_order_acquire)) {
         std::this_thread::yield();
       }
-      second_result = node->drain_and_stop(2s);
+      second_result = node->drain_and_stop(kPatience);
     });
   start.store(true, std::memory_order_release);
   first.join();
