@@ -16,4 +16,5 @@
 
 - Native capture: an incident trigger still queued when shutdown ran out of time,
   or when storage failed, was lost without being reported. It now gets its
-  incident, or is counted in `trigger_intent_lost`.
+  incident within `shutdown.incident_budget_ms` (new, default 1000), or is counted
+  in `trigger_intent_lost`. `capture.json` has a new field, `cutoff_triggers`.

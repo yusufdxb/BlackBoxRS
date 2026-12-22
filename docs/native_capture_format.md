@@ -156,7 +156,9 @@ Each incident `capture.json` uses schema
 timestamp, requested and actual steady-time bounds, selected segment identity,
 sequence range, size and SHA-256, cumulative received/committed/dropped counts,
 and three explicit completeness booleans: `history_complete`,
-`post_window_elapsed`, and `links_complete`. A configured history duration does
+`post_window_elapsed`, and `links_complete`. `cutoff_triggers` lists triggers that
+joined the incident at the shutdown cutoff, with sequence, time and record,
+because their own records are not in a segment. A configured history duration does
 not imply completeness when any of these fields says otherwise.
 
 Readers validate schema versions, sidecar size and hash, MCAP framing and CRCs,

@@ -130,7 +130,8 @@ if(BUILD_TESTING)
       recorder
       rosbag2_exporter)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/test_${test_name}.cpp")
-      ament_add_gtest(test_${test_name} test/test_${test_name}.cpp)
+      # The recorder cases use a deliberately slow writer; the default is 60 s.
+      ament_add_gtest(test_${test_name} test/test_${test_name}.cpp TIMEOUT 300)
       if(TARGET test_${test_name})
         target_link_libraries(test_${test_name} blackbox_capture_core)
         if(test_name STREQUAL "recorder")

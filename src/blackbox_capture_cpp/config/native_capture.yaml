@@ -75,3 +75,7 @@
     # thread; zero preserves the standalone recorder's original stdout surface.
     status.rate_summary_period_ms: 0
     shutdown.drain_timeout_ms: 5000
+    # Extra time after the drain deadline to open incidents for triggers that
+    # are still queued. Keep drain plus budget below the supervisor kill timeout
+    # (capture.native_shutdown_timeout_sec, default 10 s).
+    shutdown.incident_budget_ms: 1000

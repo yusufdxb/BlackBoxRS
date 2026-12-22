@@ -61,7 +61,8 @@ per-reason ledgers remain authoritative if the reserve itself is exhausted.
 | ROS clock rollback or jump | Preserve steady ordering and emit a clock event with signed ROS evidence | Ordered chronology, anomalous ROS time |
 | Wall-clock adjustment | No effect on ordering or deadlines | No evidence degradation |
 | SIGTERM or SIGINT | Stop admission, drain queued work until the configured cutoff, close and sync, publish clean or incomplete state | Clean only if reconciliation and close succeed |
-| Shutdown deadline passes with a trigger still queued | Write that trigger record and open its incident over the segments already on disk, then discard the rest. If storage has failed, count the trigger in `trigger_intent_lost` | Incident is partial: `post_window_elapsed` is false |
+| Shutdown deadline passes with a trigger still queued | A trigger inside the window of the open incident joins it and is named in `cutoff_triggers`. Otherwise its record is written and an incident is opened over the segments already on disk, as long as `shutdown.incident_budget_ms` (default 1000) has not run out. Triggers that do not fit are counted in `trigger_intent_lost`. A disk write already begun is not interrupted, so one slow incident can overrun the budget | Incident is partial: `post_window_elapsed` is false |
+| Writer thread dies from an exception | Discard and count everything still queued, including an alert raised at stop. Each lost trigger counts in `trigger_intent_lost`, an open incident in `incident_manifest_errors` | Incomplete |
 | SIGKILL or process crash | Leave `.partial.mcap`; recovery accepts only a valid prefix and marks unknown tail loss | Incomplete unless an earlier closed segment is used |
 | Allocation failure at startup | Fail before subscriptions and report configuration/startup error | No session claimed |
 | Runtime allocator failure outside pools | Enter explicit invariant or recorder fault, stop unsafe admission | Incomplete |

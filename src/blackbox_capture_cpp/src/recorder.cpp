@@ -402,6 +402,10 @@ public:
     if (writer_thread_.joinable()) {
       writer_thread_.join();
     }
+    if (!event_ring_->empty() || !trigger_commands_->empty()) {
+      // Only a writer that died early leaves anything, such as the alert above.
+      discard_remaining_for_shutdown(DropReason::kStorageFault);
+    }
     drain_reclaimed();
 
     const bool clean = writer_clean_.load(std::memory_order_acquire) && event_ring_->empty();
@@ -782,6 +786,12 @@ private:
     failure_after_bytes_ = node_.declare_parameter<int64_t>(
       "storage.failure_injection_fail_after_bytes", -1);
 
+    // Test hooks for a writer thread that dies from an exception.
+    crash_after_messages_ = node_.declare_parameter<int64_t>(
+      "storage.failure_injection_crash_after_messages", -1);
+    crash_on_trigger_ = node_.declare_parameter<bool>(
+      "storage.failure_injection_crash_on_trigger", false);
+
     dead_topic_timeout_ns_ = checked_seconds_ns(
       node_.declare_parameter<double>("trigger.dead_topic_timeout_sec", 2.0),
       "trigger.dead_topic_timeout_sec");
@@ -830,6 +840,12 @@ private:
       checked_positive<int64_t>(
         node_.declare_parameter<int64_t>("shutdown.drain_timeout_ms", 5000),
         "shutdown.drain_timeout_ms"));
+    const int64_t incident_budget_ms =
+      node_.declare_parameter<int64_t>("shutdown.incident_budget_ms", 1000);
+    if (incident_budget_ms < 0) {
+      throw std::invalid_argument("shutdown.incident_budget_ms must be zero or positive");
+    }
+    incident_budget_ = std::chrono::milliseconds(incident_budget_ms);
   }
 
   void parse_expected_rates(const std::vector<std::string> & specifications)
@@ -2446,6 +2462,9 @@ private:
       writer_clean_.store(false, std::memory_order_release);
       drain_incomplete_.store(true, std::memory_order_release);
       discard_remaining_for_shutdown(DropReason::kStorageFault);
+      if (active_trigger_sequence_ != 0U) {
+        record_manifest_error();  // The open incident gets no manifest.
+      }
       (void)writer_->close();
     }
     writer_running_.store(false, std::memory_order_release);
@@ -2486,7 +2505,12 @@ private:
               metrics_->record_committed(event.header.topic_id, event.header.payload_size);
               event_accounted = true;
               if (has_flag(event.header.flags, EventFlag::kTriggerEvent)) {
-                activate_trigger_intent(event.header.sequence, event.header.monotonic_ns);
+                activate_or_count_lost(event.header.sequence, event.header.monotonic_ns);
+              } else if (crash_after_messages_ > 0 &&
+                has_flag(event.header.flags, EventFlag::kSerializedMessage) &&
+                --crash_after_messages_ == 0)
+              {
+                throw std::runtime_error("injected writer crash");
               }
               (void)sync_closed_segments();
             } else {
@@ -2572,8 +2596,25 @@ private:
     }
   }
 
+  // An exception here ends the writer. With an incident open, that incident is
+  // counted as missing its manifest; otherwise this trigger is lost.
+  void activate_or_count_lost(uint64_t sequence, uint64_t monotonic_ns)
+  {
+    try {
+      activate_trigger_intent(sequence, monotonic_ns);
+    } catch (...) {
+      if (active_trigger_sequence_ == 0U) {
+        trigger_intent_lost_.fetch_add(1U, std::memory_order_relaxed);
+      }
+      throw;
+    }
+  }
+
   void activate_trigger_intent(uint64_t sequence, uint64_t monotonic_ns)
   {
+    if (crash_on_trigger_) {
+      throw std::runtime_error("injected crash while opening an incident");
+    }
     if (active_trigger_sequence_ == 0U) {
       active_trigger_sequence_ = sequence;
       trigger_start_ns_ = monotonic_ns;
@@ -2590,7 +2631,7 @@ private:
   {
     TriggerCommand command{};
     while (trigger_commands_->try_pop(command)) {
-      activate_trigger_intent(command.sequence, command.monotonic_ns);
+      activate_or_count_lost(command.sequence, command.monotonic_ns);
     }
   }
 
@@ -2940,6 +2981,7 @@ private:
     active_incident_segments_.clear();
     active_incident_segment_bytes_ = 0U;
     active_incident_directory_.clear();
+    active_incident_cutoff_triggers_.clear();
     active_incident_links_complete_ = true;
     active_incident_storage_error_ = false;
     active_trigger_sequence_ = 0U;
@@ -2989,6 +3031,7 @@ private:
              << "\"received\":" << metrics.received << ','
              << "\"committed\":" << metrics.committed << ','
              << "\"dropped\":" << metrics.dropped << ','
+             << "\"cutoff_triggers\":[" << active_incident_cutoff_triggers_ << "],"
              << "\"window_event_count\":";
     uint64_t window_event_count = 0U;
     for (const SegmentInfo & info : active_incident_segments_) {
@@ -3066,24 +3109,36 @@ private:
   }
 
   // The drain deadline has passed and the backlog is about to be discarded. A
-  // trigger in it still gets an incident over the segments already on disk.
-  // The cost past the deadline is one record and one rotation per incident;
-  // further triggers inside its window join it. False means the trigger is lost.
+  // trigger in it still gets an incident over the segments already on disk. One
+  // inside the window of the open incident joins it at no cost and is named in
+  // its manifest. Opening an incident writes to disk, so none is started after
+  // the budget; a write already begun is not interrupted. False: trigger lost.
   bool open_incident_at_cutoff(
     uint64_t sequence, uint64_t monotonic_ns, const Event * record,
-    bool * written = nullptr) noexcept
+    std::chrono::steady_clock::time_point budget_end, bool * written) noexcept
   {
     try {
-      if (active_trigger_sequence_ != 0U && post_trigger_deadline_ns_ != 0U &&
-        monotonic_ns >= post_trigger_deadline_ns_)
-      {
-        finalize_incident_manifest(false);
-        post_trigger_deadline_ns_ = 0U;
-      }
       if (writer_faulted_.load(std::memory_order_acquire) || writer_->faulted()) {
         return false;
       }
-      if (active_trigger_sequence_ == 0U && record != nullptr) {
+      if (active_trigger_sequence_ != 0U && monotonic_ns < post_trigger_deadline_ns_) {
+        name_cutoff_trigger(sequence, monotonic_ns, record);
+        activate_trigger_intent(sequence, monotonic_ns);
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= budget_end) {
+        return false;
+      }
+      if (active_trigger_sequence_ != 0U) {
+        // Close the segment first: its tail belongs to the open incident.
+        rotate_writer();
+        finalize_incident_manifest(false);
+        post_trigger_deadline_ns_ = 0U;
+        if (writer_faulted_.load(std::memory_order_acquire) || writer_->faulted()) {
+          return false;
+        }
+      }
+      if (record != nullptr) {
         if (!writer_->write_event(*record, *arena_).ok()) {
           metrics_->record_storage_error();
           latch_writer_fault();
@@ -3097,36 +3152,59 @@ private:
     } catch (...) {
       metrics_->record_storage_error();
       latch_writer_fault();
-      return false;
+      // An incident that did open is counted by its missing manifest instead.
+      return active_trigger_sequence_ == sequence;
     }
+  }
+
+  // The record of a joining trigger is discarded with the backlog, so the
+  // manifest carries it. Its payload is a JSON object the recorder wrote.
+  void name_cutoff_trigger(uint64_t sequence, uint64_t monotonic_ns, const Event * record)
+  {
+    std::string payload;
+    if (record != nullptr) {
+      payload.resize(record->payload.size);
+      if (!arena_->copy_out(
+          record->payload, reinterpret_cast<std::byte *>(payload.data()), payload.size()))
+      {
+        payload.clear();
+      }
+    }
+    std::string & list = active_incident_cutoff_triggers_;
+    list += list.empty() ? "" : ",";
+    list += "{\"sequence\":" + std::to_string(sequence) + ",\"monotonic_ns\":" +
+      std::to_string(monotonic_ns) + ",\"record\":" + (payload.empty() ? "null" : payload) + "}";
   }
 
   void discard_remaining_for_shutdown(
     DropReason reason = DropReason::kShutdownCutoff) noexcept
   {
+    const auto budget_end = std::chrono::steady_clock::now() + incident_budget_;
+    bool written = false;
     TriggerCommand command{};
     while (trigger_commands_->try_pop(command)) {
       if (reason != DropReason::kShutdownCutoff ||
-        !open_incident_at_cutoff(command.sequence, command.monotonic_ns, nullptr))
+        !open_incident_at_cutoff(
+          command.sequence, command.monotonic_ns, nullptr, budget_end, &written))
       {
         trigger_intent_lost_.fetch_add(1U, std::memory_order_relaxed);
       }
     }
     Event event{};
     while (event_ring_->try_pop(event)) {
-      bool written = false;
+      written = false;
       const bool incident_open = reason == DropReason::kShutdownCutoff &&
         has_flag(event.header.flags, EventFlag::kTriggerEvent) &&
         open_incident_at_cutoff(
-        event.header.sequence, event.header.monotonic_ns, &event, &written);
+        event.header.sequence, event.header.monotonic_ns, &event, budget_end, &written);
       if (!written) {
         metrics_->record_drop(
           event.header.topic_id, reason,
           event.header.payload_size, event.header.monotonic_ns,
           event.header.sequence);
-        if (!incident_open) {
-          count_lost_event(event);
-        }
+      }
+      if (!incident_open) {
+        count_lost_event(event);
       }
       if (event.payload.valid()) {
         (void)reclaim_ring_->try_push(event.payload, AdmissionClass::kData);
@@ -3238,6 +3316,7 @@ private:
   std::chrono::milliseconds flush_period_{250};
   std::chrono::milliseconds failure_delay_{0};
   std::chrono::milliseconds drain_timeout_{5000};
+  std::chrono::milliseconds incident_budget_{1000};
   uint32_t max_topics_{1024};
   std::size_t max_graph_nodes_{2048};
   std::size_t topic_string_bytes_{262144};
@@ -3274,6 +3353,8 @@ private:
   std::size_t max_sessions_{10};
   uint64_t reserved_session_bytes_{0};
   int64_t failure_after_bytes_{-1};
+  int64_t crash_after_messages_{-1};
+  bool crash_on_trigger_{false};
   uint64_t dead_topic_timeout_ns_{2000000000ULL};
   uint64_t clock_forward_jump_ns_{1000000000ULL};
   uint64_t clock_backward_jump_ns_{1000000ULL};
@@ -3399,6 +3480,7 @@ private:
   uint64_t trigger_start_ns_{0};
   uint64_t post_trigger_deadline_ns_{0};
   uint64_t active_incident_segment_bytes_{0};
+  std::string active_incident_cutoff_triggers_;
 };
 
 RecorderNode::RecorderNode(const rclcpp::NodeOptions & options)

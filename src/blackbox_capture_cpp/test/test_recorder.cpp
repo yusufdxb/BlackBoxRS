@@ -25,6 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -35,6 +36,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -1038,6 +1040,252 @@ TEST_F(RecorderNodeTest, TriggerThatCannotBeSavedIsReportedAsLost)
   EXPECT_NE(result.final_status.find("STOPPED_INCOMPLETE"), std::string::npos);
   EXPECT_NE(result.final_status.find("\"writer_faulted\":true"), std::string::npos);
   EXPECT_GT(json_uint(result.final_status, "trigger_intent_lost"), 0U) << result.final_status;
+}
+
+// A recorder and a publisher on one executor, for shutdown and crash cases.
+// Every step waits for a state, and each case depends only on event order.
+class CutoffRig
+{
+public:
+  explicit CutoffRig(std::vector<rclcpp::Parameter> overrides, bool subscribed = true)
+  {
+    std::vector<rclcpp::Parameter> parameters = minimal_parameters(directory_.path());
+    const std::vector<rclcpp::Parameter> common{
+      {"capture.topics", std::vector<std::string>{"/cutoff"}},
+      {"capture.priority_tier_0", std::vector<std::string>{"/cutoff"}},
+      {"capture.discovery_period_ms", 10},
+      {"capture.max_payload_bytes", 2097152},
+      {"buffer.event_capacity", 4096},
+      {"buffer.payload_block_size", 4096},
+      {"buffer.payload_block_count", 4096},
+      {"storage.segment_max_bytes", 67108864},
+      {"storage.segment_max_duration_sec", 600.0},
+      {"storage.retention_max_bytes", 268435456},
+      {"storage.retention_max_segments", 64},
+      {"storage.max_incidents", 8},
+      {"trigger.dead_topic_timeout_sec", 600.0}};
+    for (const auto & list : {common, overrides}) {
+      for (const rclcpp::Parameter & parameter : list) {
+        const auto same = std::find_if(
+          parameters.begin(), parameters.end(), [&](const rclcpp::Parameter & other) {
+            return other.get_name() == parameter.get_name();
+          });
+        if (same == parameters.end()) {
+          parameters.push_back(parameter);
+        } else {
+          *same = parameter;
+        }
+      }
+    }
+    publisher_node_ = std::make_shared<rclcpp::Node>("cutoff_publisher");
+    publisher_ = publisher_node_->create_publisher<std_msgs::msg::String>("/cutoff", 100);
+    rclcpp::NodeOptions options;
+    options.parameter_overrides(parameters);
+    recorder_ = std::make_shared<RecorderNode>(options);
+    executor_.add_node(publisher_node_);
+    executor_.add_node(recorder_);
+    if (subscribed) {
+      EXPECT_TRUE(wait([this]() {return publisher_->get_subscription_count() > 0U;}));
+    }
+  }
+
+  bool wait(const std::function<bool()> & condition, bool spin = true)
+  {
+    const auto limit = std::chrono::steady_clock::now() + 60s;
+    while (!condition()) {
+      if (std::chrono::steady_clock::now() > limit) {
+        return false;
+      }
+      if (spin) {
+        executor_.spin_some();
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+    return true;
+  }
+
+  void publish(std::size_t bytes)
+  {
+    std_msgs::msg::String message;
+    message.data.assign(bytes, 'x');
+    publisher_->publish(message);
+  }
+
+  // Stops at the first tier 0 loss, before the next trigger tick can report it.
+  void publish_until_critical_loss(std::size_t bytes)
+  {
+    EXPECT_TRUE(
+      wait(
+        [this, bytes]() {
+          if (field("critical_dropped") > 0U) {
+            return true;
+          }
+          publish(bytes);
+          return false;
+        }));
+  }
+
+  void stop(std::chrono::milliseconds drain)
+  {
+    executor_.remove_node(recorder_);
+    (void)recorder_->drain_and_stop(drain);
+  }
+
+  uint64_t field(const std::string & name) const
+  {
+    return json_uint(recorder_->status_json(), name);
+  }
+
+  std::string status() const {return recorder_->status_json();}
+
+  bool has_incident() const
+  {
+    for (const auto & entry : std::filesystem::recursive_directory_iterator(directory_.path())) {
+      if (entry.path().filename().string().rfind("incident_", 0U) == 0U) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::vector<std::string> manifests() const
+  {
+    std::vector<std::filesystem::path> paths;
+    for (const auto & entry : std::filesystem::recursive_directory_iterator(directory_.path())) {
+      if (entry.path().filename() == "capture.json") {
+        paths.push_back(entry.path());
+      }
+    }
+    std::sort(paths.begin(), paths.end());
+    std::vector<std::string> result;
+    for (const auto & path : paths) {
+      std::ifstream stream(path);
+      result.emplace_back(
+        (std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    }
+    return result;
+  }
+
+private:
+  TestDirectory directory_;
+  std::shared_ptr<rclcpp::Node> publisher_node_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr publisher_;
+  std::shared_ptr<RecorderNode> recorder_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+};
+
+const std::vector<std::string> kWithMissingTopic{"/cutoff", "/never_published"};
+
+TEST_F(RecorderNodeTest, LaterTriggerAtCutoffDoesNotCutTheOpenIncidentShort)
+{
+  // The missing topic opens an incident with a 4 s window. The backlog needs
+  // more than 8 s, so the writer is still inside it when the window ends.
+  CutoffRig rig({{"capture.topics", kWithMissingTopic},
+      {"trigger.dead_topic_timeout_sec", 0.3}, {"buffer.post_trigger_seconds", 4.0},
+      {"storage.failure_injection_delay_ms", 100}});
+  ASSERT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
+  const auto window_end = std::chrono::steady_clock::now() + 4100ms;
+  const uint64_t before = rig.field("committed");
+  for (int index = 0; index < 10; ++index) {
+    rig.publish(200U);
+  }
+  ASSERT_TRUE(rig.wait([&]() {return rig.field("committed") >= before + 10U;}));
+  const uint64_t on_disk = rig.field("committed");
+  rig.publish_until_critical_loss(1048576U);
+  std::this_thread::sleep_until(window_end);
+  ASSERT_GT(rig.field("queue_depth"), 0U);
+  rig.stop(0ms);   // the pending alert becomes a trigger now, after the window
+
+  const std::vector<std::string> manifests = rig.manifests();
+  ASSERT_EQ(manifests.size(), 2U) << rig.status();
+  EXPECT_GE(json_uint(manifests[0], "window_event_count"), on_disk) << manifests[0];
+  EXPECT_EQ(rig.field("trigger_intent_lost"), 0U);
+}
+
+TEST_F(RecorderNodeTest, TriggerJoiningAnIncidentAtCutoffIsNamedInItsManifest)
+{
+  CutoffRig rig({{"capture.topics", kWithMissingTopic},
+      {"trigger.dead_topic_timeout_sec", 0.3}, {"buffer.post_trigger_seconds", 600.0},
+      {"storage.failure_injection_delay_ms", 100}});
+  ASSERT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
+  rig.publish_until_critical_loss(1048576U);
+  rig.stop(0ms);
+
+  const std::vector<std::string> manifests = rig.manifests();
+  ASSERT_EQ(manifests.size(), 1U) << rig.status();
+  // Code 6, payload exhausted, with its topic.
+  EXPECT_NE(
+    manifests[0].find("\"cutoff_triggers\":[{\"sequence\":"), std::string::npos) << manifests[0];
+  EXPECT_NE(manifests[0].find("\"record\":{\"code\":6,"), std::string::npos) << manifests[0];
+  EXPECT_NE(manifests[0].find("\"topic\":\"/cutoff\"}"), std::string::npos) << manifests[0];
+  EXPECT_EQ(rig.field("trigger_intent_lost"), 0U);
+}
+
+TEST_F(RecorderNodeTest, TriggersBeyondTheCutoffBudgetAreCounted)
+{
+  // No budget at all: nothing may be opened, and the trigger must be counted.
+  CutoffRig none({{"shutdown.incident_budget_ms", 0},
+      {"storage.failure_injection_delay_ms", 100}});
+  none.publish_until_critical_loss(1048576U);
+  none.stop(0ms);
+  EXPECT_TRUE(none.manifests().empty());
+  EXPECT_GE(none.field("trigger_intent_lost"), 1U) << none.status();
+
+  // Two incidents wait. Opening the first takes at least three writes of 100 ms,
+  // which uses up the 200 ms budget, so the second one is counted.
+  CutoffRig some({{"capture.topics", kWithMissingTopic},
+      {"trigger.dead_topic_timeout_sec", 1.0}, {"buffer.post_trigger_seconds", 0.001},
+      {"shutdown.incident_budget_ms", 200}, {"storage.failure_injection_delay_ms", 100}});
+  some.publish_until_critical_loss(1048576U);
+  const auto both_queued = std::chrono::steady_clock::now() + 1500ms;
+  ASSERT_TRUE(some.wait([&]() {return std::chrono::steady_clock::now() > both_queued;}));
+  some.stop(0ms);
+  EXPECT_EQ(some.manifests().size(), 1U) << some.status();
+  EXPECT_GE(some.field("trigger_intent_lost"), 1U) << some.status();
+}
+
+TEST_F(RecorderNodeTest, AlertAfterAWriterCrashIsCountedAsLost)
+{
+  // The writer dies on its 8th message, with 16 MB of messages queued behind.
+  CutoffRig rig({{"storage.failure_injection_delay_ms", 100},
+      {"storage.failure_injection_crash_after_messages", 8}});
+  rig.publish_until_critical_loss(1048576U);
+  // No spinning: no trigger tick runs, so the alert is still pending at stop.
+  ASSERT_TRUE(
+    rig.wait(
+      [&rig]() {return rig.status().find("\"writer_alive\":false") != std::string::npos;}, false));
+  const uint64_t before = rig.field("trigger_intent_lost");
+  rig.stop(3s);
+  EXPECT_EQ(rig.field("trigger_intent_lost"), before + 1U) << rig.status();
+  EXPECT_EQ(rig.field("queue_depth"), 0U);
+  EXPECT_NE(rig.status().find("STOPPED_INCOMPLETE"), std::string::npos);
+}
+
+TEST_F(RecorderNodeTest, CrashWhileOpeningAnIncidentCountsItsTrigger)
+{
+  // One topic that never appears raises exactly one trigger.
+  CutoffRig rig({{"capture.topics", std::vector<std::string>{"/never_published"}},
+      {"trigger.dead_topic_timeout_sec", 0.3},
+      {"storage.failure_injection_crash_on_trigger", true}}, false);
+  ASSERT_TRUE(
+    rig.wait([&rig]() {return rig.status().find("\"writer_alive\":false") != std::string::npos;}));
+  EXPECT_EQ(rig.field("trigger_intent_lost"), 1U) << rig.status();
+  rig.stop(3s);
+  EXPECT_EQ(rig.field("trigger_intent_lost"), 1U) << rig.status();
+}
+
+TEST_F(RecorderNodeTest, CrashWithAnOpenIncidentCountsTheMissingManifest)
+{
+  CutoffRig rig({{"capture.topics", kWithMissingTopic},
+      {"trigger.dead_topic_timeout_sec", 0.3}, {"buffer.post_trigger_seconds", 600.0},
+      {"storage.failure_injection_crash_after_messages", 1}});
+  ASSERT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
+  rig.publish(200U);
+  ASSERT_TRUE(
+    rig.wait([&rig]() {return rig.status().find("\"writer_alive\":false") != std::string::npos;}));
+  rig.stop(3s);
+  EXPECT_TRUE(rig.manifests().empty());
+  EXPECT_EQ(rig.field("incident_manifest_errors"), 1U) << rig.status();
 }
 
 TEST_F(RecorderNodeTest, PublisherTypeChangeGetsANewDurableTopicDefinition)
