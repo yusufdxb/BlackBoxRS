@@ -11,3 +11,9 @@
 - `recovery_tolerance_percent` is new and optional. It defaults to half of
   `tolerance_percent` and must be smaller than it. The frequency detector now
   reports a fault once, then waits for the rate to recover.
+
+### Fixed
+
+- Native capture: an incident trigger still queued when shutdown ran out of time,
+  or when storage failed, was lost without being reported. It now gets its
+  incident, or is counted in `trigger_intent_lost`.

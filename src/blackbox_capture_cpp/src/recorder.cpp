@@ -379,6 +379,8 @@ public:
     jump_handler_.reset();
     drain_reclaimed_unlocked();
     emit_clock_events_unlocked();
+    // A tier 0 loss since the last trigger tick still deserves its incident.
+    emit_critical_drop_unlocked(monotonic_now_ns());
     subscriptions_.clear();
     producer_active_.clear(std::memory_order_release);
 
@@ -2089,8 +2091,11 @@ private:
     }
   }
 
-  void count_critical_drop(const Event & event) noexcept
+  void count_lost_event(const Event & event) noexcept
   {
+    if (has_flag(event.header.flags, EventFlag::kTriggerEvent)) {
+      trigger_intent_lost_.fetch_add(1U, std::memory_order_relaxed);
+    }
     // Control events are high priority too, but are not serialized messages.
     if (has_flag(event.header.flags, EventFlag::kSerializedMessage) &&
       has_flag(event.header.flags, EventFlag::kHighPriority))
@@ -2473,7 +2478,7 @@ private:
               event.header.topic_id, DropReason::kStorageFault,
               event.header.payload_size, event.header.monotonic_ns,
               event.header.sequence);
-            count_critical_drop(event);
+            count_lost_event(event);
             event_accounted = true;
           } else {
             const CaptureStatus status = writer_->write_event(event, *arena_);
@@ -2490,7 +2495,7 @@ private:
                 event.header.topic_id, DropReason::kStorageFault,
                 event.header.payload_size, event.header.monotonic_ns,
                 event.header.sequence);
-              count_critical_drop(event);
+              count_lost_event(event);
               event_accounted = true;
               latch_writer_fault();
             }
@@ -2501,7 +2506,7 @@ private:
               event.header.topic_id, DropReason::kStorageFault,
               event.header.payload_size, event.header.monotonic_ns,
               event.header.sequence);
-            count_critical_drop(event);
+            count_lost_event(event);
           }
           reclaim_writer_payload(event);
           throw;
@@ -2544,6 +2549,9 @@ private:
       metrics_->record_storage_error();
       latch_writer_fault();
       writer_clean_.store(false, std::memory_order_release);
+      if (active_trigger_sequence_ != 0U) {
+        record_manifest_error();  // The open incident gets no manifest.
+      }
     } else {
       (void)sync_closed_segments();
       finalize_incident_manifest(false);
@@ -3057,16 +3065,69 @@ private:
     }
   }
 
+  // The drain deadline has passed and the backlog is about to be discarded. A
+  // trigger in it still gets an incident over the segments already on disk.
+  // The cost past the deadline is one record and one rotation per incident;
+  // further triggers inside its window join it. False means the trigger is lost.
+  bool open_incident_at_cutoff(
+    uint64_t sequence, uint64_t monotonic_ns, const Event * record,
+    bool * written = nullptr) noexcept
+  {
+    try {
+      if (active_trigger_sequence_ != 0U && post_trigger_deadline_ns_ != 0U &&
+        monotonic_ns >= post_trigger_deadline_ns_)
+      {
+        finalize_incident_manifest(false);
+        post_trigger_deadline_ns_ = 0U;
+      }
+      if (writer_faulted_.load(std::memory_order_acquire) || writer_->faulted()) {
+        return false;
+      }
+      if (active_trigger_sequence_ == 0U && record != nullptr) {
+        if (!writer_->write_event(*record, *arena_).ok()) {
+          metrics_->record_storage_error();
+          latch_writer_fault();
+          return false;
+        }
+        metrics_->record_committed(record->header.topic_id, record->header.payload_size);
+        *written = true;
+      }
+      activate_trigger_intent(sequence, monotonic_ns);
+      return true;
+    } catch (...) {
+      metrics_->record_storage_error();
+      latch_writer_fault();
+      return false;
+    }
+  }
+
   void discard_remaining_for_shutdown(
     DropReason reason = DropReason::kShutdownCutoff) noexcept
   {
+    TriggerCommand command{};
+    while (trigger_commands_->try_pop(command)) {
+      if (reason != DropReason::kShutdownCutoff ||
+        !open_incident_at_cutoff(command.sequence, command.monotonic_ns, nullptr))
+      {
+        trigger_intent_lost_.fetch_add(1U, std::memory_order_relaxed);
+      }
+    }
     Event event{};
     while (event_ring_->try_pop(event)) {
-      metrics_->record_drop(
-        event.header.topic_id, reason,
-        event.header.payload_size, event.header.monotonic_ns,
-        event.header.sequence);
-      count_critical_drop(event);
+      bool written = false;
+      const bool incident_open = reason == DropReason::kShutdownCutoff &&
+        has_flag(event.header.flags, EventFlag::kTriggerEvent) &&
+        open_incident_at_cutoff(
+        event.header.sequence, event.header.monotonic_ns, &event, &written);
+      if (!written) {
+        metrics_->record_drop(
+          event.header.topic_id, reason,
+          event.header.payload_size, event.header.monotonic_ns,
+          event.header.sequence);
+        if (!incident_open) {
+          count_lost_event(event);
+        }
+      }
       if (event.payload.valid()) {
         (void)reclaim_ring_->try_push(event.payload, AdmissionClass::kData);
       }

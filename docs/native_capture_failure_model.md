@@ -61,6 +61,7 @@ per-reason ledgers remain authoritative if the reserve itself is exhausted.
 | ROS clock rollback or jump | Preserve steady ordering and emit a clock event with signed ROS evidence | Ordered chronology, anomalous ROS time |
 | Wall-clock adjustment | No effect on ordering or deadlines | No evidence degradation |
 | SIGTERM or SIGINT | Stop admission, drain queued work until the configured cutoff, close and sync, publish clean or incomplete state | Clean only if reconciliation and close succeed |
+| Shutdown deadline passes with a trigger still queued | Write that trigger record and open its incident over the segments already on disk, then discard the rest. If storage has failed, count the trigger in `trigger_intent_lost` | Incident is partial: `post_window_elapsed` is false |
 | SIGKILL or process crash | Leave `.partial.mcap`; recovery accepts only a valid prefix and marks unknown tail loss | Incomplete unless an earlier closed segment is used |
 | Allocation failure at startup | Fail before subscriptions and report configuration/startup error | No session claimed |
 | Runtime allocator failure outside pools | Enter explicit invariant or recorder fault, stop unsafe admission | Incomplete |

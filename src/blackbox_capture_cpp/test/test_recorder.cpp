@@ -857,7 +857,8 @@ uint64_t ledger_drops(const std::string & status, const std::string & topic)
 // 16 MB of payload blocks fill long before the 4096 descriptors do.
 PressureResult run_large_payload_pressure(
   const std::filesystem::path & directory, const std::string & critical_topic,
-  int64_t fail_after_bytes = -1)
+  int64_t fail_after_bytes = -1, bool stop_at_first_critical_loss = false,
+  std::chrono::milliseconds drain = 3s)
 {
   auto publisher_node = std::make_shared<rclcpp::Node>("pressure_test_publisher");
   auto image = publisher_node->create_publisher<std_msgs::msg::String>("/pressure_image", 10);
@@ -885,7 +886,9 @@ PressureResult run_large_payload_pressure(
   parameters.emplace_back(
     "capture.priority_tier_0", std::vector<std::string>{critical_topic});
   parameters.emplace_back("capture.discovery_period_ms", 10);
-  parameters.emplace_back("storage.failure_injection_delay_ms", 40);
+  // When stopping at the first loss, about 16 MB are queued ahead of the trigger.
+  parameters.emplace_back(
+    "storage.failure_injection_delay_ms", stop_at_first_critical_loss ? 100 : 40);
   parameters.emplace_back("storage.failure_injection_fail_after_bytes", fail_after_bytes);
   rclcpp::NodeOptions options;
   options.parameter_overrides(parameters);
@@ -920,11 +923,16 @@ PressureResult run_large_payload_pressure(
     result.saw_shedding = result.saw_shedding || shedding;
     result.loss_without_shedding = result.loss_without_shedding ||
       (!shedding && json_uint(result.worst_status, "critical_dropped") > 0U);
+    if (stop_at_first_critical_loss &&
+      json_uint(result.worst_status, "critical_dropped") > 0U)
+    {
+      break;
+    }
     std::this_thread::sleep_for(5ms);
   }
   executor.remove_node(recorder);
   executor.remove_node(publisher_node);
-  (void)recorder->drain_and_stop(3s);
+  (void)recorder->drain_and_stop(drain);
   result.final_status = recorder->status_json();
   return result;
 }
@@ -989,6 +997,47 @@ TEST_F(RecorderNodeTest, CriticalDropChangesStateAndRaisesATrigger)
     incident = incident || entry.path().filename().string().rfind("incident_", 0U) == 0U;
   }
   EXPECT_TRUE(incident) << result.final_status;
+}
+
+TEST_F(RecorderNodeTest, TriggerBehindTheBacklogStillGetsItsIncidentAtShutdown)
+{
+  TestDirectory directory;
+  // No drain time: the writer can never reach the trigger by itself.
+  const PressureResult result =
+    run_large_payload_pressure(directory.path(), "/pressure_image", -1, true, 0s);
+  ASSERT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  EXPECT_NE(
+    result.final_status.find(reason_field(DropReason::kShutdownCutoff)), std::string::npos)
+    << "nothing was cut off, so the case was not exercised";
+  EXPECT_NE(result.final_status.find("STOPPED_INCOMPLETE"), std::string::npos);
+  unsigned int manifests = 0U;
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(directory.path())) {
+    if (entry.path().filename() == "capture.json" &&
+      entry.path().parent_path().filename().string().rfind("incident_", 0U) == 0U)
+    {
+      std::ifstream stream(entry.path());
+      const std::string manifest(
+        (std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+      EXPECT_GT(json_uint(manifest, "window_event_count"), 0U) << manifest;
+      EXPECT_NE(manifest.find("\"post_window_elapsed\":false"), std::string::npos);
+      ++manifests;
+    }
+  }
+  EXPECT_EQ(manifests, 1U) << result.final_status;
+  EXPECT_EQ(json_uint(result.final_status, "trigger_intent_lost"), 0U);
+  EXPECT_EQ(json_uint(result.final_status, "incident_manifest_errors"), 0U);
+}
+
+TEST_F(RecorderNodeTest, TriggerThatCannotBeSavedIsReportedAsLost)
+{
+  TestDirectory directory;
+  // The disk fails at 8 MB, with the trigger still about 8 MB further back.
+  const PressureResult result =
+    run_large_payload_pressure(directory.path(), "/pressure_image", 8388608, true, 60s);
+  ASSERT_GT(json_uint(result.final_status, "critical_dropped"), 0U);
+  EXPECT_NE(result.final_status.find("STOPPED_INCOMPLETE"), std::string::npos);
+  EXPECT_NE(result.final_status.find("\"writer_faulted\":true"), std::string::npos);
+  EXPECT_GT(json_uint(result.final_status, "trigger_intent_lost"), 0U) << result.final_status;
 }
 
 TEST_F(RecorderNodeTest, PublisherTypeChangeGetsANewDurableTopicDefinition)
