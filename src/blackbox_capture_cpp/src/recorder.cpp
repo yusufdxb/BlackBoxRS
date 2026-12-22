@@ -2506,7 +2506,8 @@ private:
               event_accounted = true;
               if (has_flag(event.header.flags, EventFlag::kTriggerEvent)) {
                 activate_or_count_lost(event.header.sequence, event.header.monotonic_ns);
-              } else if (crash_after_messages_ > 0 &&
+              }
+              if (crash_after_messages_ > 0 &&
                 has_flag(event.header.flags, EventFlag::kSerializedMessage) &&
                 --crash_after_messages_ == 0)
               {
