@@ -842,8 +842,8 @@ private:
         "shutdown.drain_timeout_ms"));
     const int64_t incident_budget_ms =
       node_.declare_parameter<int64_t>("shutdown.incident_budget_ms", 1000);
-    if (incident_budget_ms < 0) {
-      throw std::invalid_argument("shutdown.incident_budget_ms must be zero or positive");
+    if (incident_budget_ms < 0 || incident_budget_ms > 60000) {
+      throw std::invalid_argument("shutdown.incident_budget_ms must be between 0 and 60000");
     }
     incident_budget_ = std::chrono::milliseconds(incident_budget_ms);
   }
@@ -3096,12 +3096,16 @@ private:
 
   void rotate_writer()
   {
+    // Without a rotation the open segment is never linked, so an incident that
+    // is active now will miss its tail.
     if (writer_faulted_.load(std::memory_order_acquire) || writer_->faulted()) {
+      active_incident_links_complete_ = false;
       return;
     }
     set_writer_counters();
     const CaptureStatus status = writer_->rotate();
     if (!status.ok()) {
+      active_incident_links_complete_ = false;
       metrics_->record_storage_error();
       latch_writer_fault();
     } else {

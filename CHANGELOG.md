@@ -18,3 +18,5 @@
   or when storage failed, was lost without being reported. It now gets its
   incident within `shutdown.incident_budget_ms` (new, default 1000), or is counted
   in `trigger_intent_lost`. `capture.json` has a new field, `cutoff_triggers`.
+  Stopping can take longer on a disk slower than about 100 ms per write; see
+  "Stop time on a slow disk" in `docs/native_capture_failure_model.md`.

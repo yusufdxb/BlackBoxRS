@@ -75,7 +75,9 @@
     # thread; zero preserves the standalone recorder's original stdout surface.
     status.rate_summary_period_ms: 0
     shutdown.drain_timeout_ms: 5000
-    # Extra time after the drain deadline to open incidents for triggers that
-    # are still queued. Keep drain plus budget below the supervisor kill timeout
-    # (capture.native_shutdown_timeout_sec, default 10 s).
+    # For how long after the drain deadline new incidents may be opened for
+    # triggers that are still queued (0 to 60000). This does not bound the stop
+    # time: an incident that was started is finished. On a disk that needs more
+    # than about 100 ms per write, raise capture.native_shutdown_timeout_sec
+    # (default 10 s), or the supervisor kills the recorder before it is done.
     shutdown.incident_budget_ms: 1000

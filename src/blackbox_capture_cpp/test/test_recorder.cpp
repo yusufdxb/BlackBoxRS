@@ -1148,6 +1148,15 @@ public:
     return false;
   }
 
+  void move_segments_away() const
+  {
+    for (const auto & entry : std::filesystem::directory_iterator(directory_.path())) {
+      if (std::filesystem::is_directory(entry.path() / "segments")) {
+        std::filesystem::rename(entry.path() / "segments", entry.path() / "moved");
+      }
+    }
+  }
+
   std::vector<std::string> manifests() const
   {
     std::vector<std::filesystem::path> paths;
@@ -1176,30 +1185,56 @@ private:
 
 const std::vector<std::string> kWithMissingTopic{"/cutoff", "/never_published"};
 
-TEST_F(RecorderNodeTest, LaterTriggerAtCutoffDoesNotCutTheOpenIncidentShort)
+// The missing topic opens an incident with a 4 s window, and ten messages follow
+// it. The backlog needs more than 8 s, so the writer is still inside it when the
+// window ends. The pending alert becomes a trigger at stop, after the window.
+// Returns the events on disk before the backlog.
+uint64_t fill_open_incident_past_its_window(CutoffRig & rig)
 {
-  // The missing topic opens an incident with a 4 s window. The backlog needs
-  // more than 8 s, so the writer is still inside it when the window ends.
-  CutoffRig rig({{"capture.topics", kWithMissingTopic},
-      {"trigger.dead_topic_timeout_sec", 0.3}, {"buffer.post_trigger_seconds", 4.0},
-      {"storage.failure_injection_delay_ms", 100}});
-  ASSERT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
+  EXPECT_TRUE(rig.wait([&rig]() {return rig.has_incident();}));
   const auto window_end = std::chrono::steady_clock::now() + 4100ms;
   const uint64_t before = rig.field("committed");
   for (int index = 0; index < 10; ++index) {
     rig.publish(200U);
   }
-  ASSERT_TRUE(rig.wait([&]() {return rig.field("committed") >= before + 10U;}));
+  EXPECT_TRUE(rig.wait([&]() {return rig.field("committed") >= before + 10U;}));
   const uint64_t on_disk = rig.field("committed");
   rig.publish_until_critical_loss(1048576U);
   std::this_thread::sleep_until(window_end);
-  ASSERT_GT(rig.field("queue_depth"), 0U);
-  rig.stop(0ms);   // the pending alert becomes a trigger now, after the window
+  EXPECT_GT(rig.field("queue_depth"), 0U);
+  return on_disk;
+}
+
+const std::vector<rclcpp::Parameter> kOpenIncident{
+  {"capture.topics", kWithMissingTopic}, {"trigger.dead_topic_timeout_sec", 0.3},
+  {"buffer.post_trigger_seconds", 4.0}, {"storage.failure_injection_delay_ms", 100}};
+
+TEST_F(RecorderNodeTest, LaterTriggerAtCutoffDoesNotCutTheOpenIncidentShort)
+{
+  CutoffRig rig(kOpenIncident);
+  const uint64_t on_disk = fill_open_incident_past_its_window(rig);
+  rig.stop(0ms);
 
   const std::vector<std::string> manifests = rig.manifests();
   ASSERT_EQ(manifests.size(), 2U) << rig.status();
   EXPECT_GE(json_uint(manifests[0], "window_event_count"), on_disk) << manifests[0];
+  EXPECT_NE(manifests[0].find("\"links_complete\":true"), std::string::npos) << manifests[0];
   EXPECT_EQ(rig.field("trigger_intent_lost"), 0U);
+}
+
+TEST_F(RecorderNodeTest, IncidentWithoutItsTailIsNotCalledComplete)
+{
+  CutoffRig rig(kOpenIncident);
+  (void)fill_open_incident_past_its_window(rig);
+  // Closing the segment renames it; without its directory that fails. Moving the
+  // directory works for root too, unlike a read-only mode.
+  rig.move_segments_away();
+  rig.stop(0ms);
+
+  EXPECT_NE(rig.status().find("\"writer_faulted\":true"), std::string::npos) << rig.status();
+  const std::vector<std::string> manifests = rig.manifests();
+  ASSERT_EQ(manifests.size(), 1U) << rig.status();
+  EXPECT_NE(manifests[0].find("\"links_complete\":false"), std::string::npos) << manifests[0];
 }
 
 TEST_F(RecorderNodeTest, TriggerJoiningAnIncidentAtCutoffIsNamedInItsManifest)
@@ -1247,16 +1282,18 @@ TEST_F(RecorderNodeTest, TriggersBeyondTheCutoffBudgetAreCounted)
 TEST_F(RecorderNodeTest, AlertAfterAWriterCrashIsCountedAsLost)
 {
   // The writer dies on its 8th message, with 16 MB of messages queued behind.
-  CutoffRig rig({{"storage.failure_injection_delay_ms", 100},
+  // The buffer warning is a trigger of its own. Fifteen messages fill 94 % of the
+  // buffer and the next is lost, so at 0.999 the loss alert is the only trigger.
+  CutoffRig rig({{"buffer.high_watermark_ratio", 0.999},
+      {"storage.failure_injection_delay_ms", 100},
       {"storage.failure_injection_crash_after_messages", 8}});
   rig.publish_until_critical_loss(1048576U);
   // No spinning: no trigger tick runs, so the alert is still pending at stop.
   ASSERT_TRUE(
     rig.wait(
       [&rig]() {return rig.status().find("\"writer_alive\":false") != std::string::npos;}, false));
-  const uint64_t before = rig.field("trigger_intent_lost");
   rig.stop(3s);
-  EXPECT_EQ(rig.field("trigger_intent_lost"), before + 1U) << rig.status();
+  EXPECT_EQ(rig.field("trigger_intent_lost"), 1U) << rig.status();
   EXPECT_EQ(rig.field("queue_depth"), 0U);
   EXPECT_NE(rig.status().find("STOPPED_INCOMPLETE"), std::string::npos);
 }
@@ -1387,6 +1424,18 @@ TEST_F(RecorderNodeTest, RejectsNegativeRateSummaryPeriodBeforeStartingThreads)
   rclcpp::NodeOptions options;
   options.parameter_overrides(parameters);
   EXPECT_THROW((void)std::make_shared<RecorderNode>(options), std::invalid_argument);
+}
+
+TEST_F(RecorderNodeTest, RejectsAnIncidentBudgetOutsideItsRange)
+{
+  for (const int64_t budget : {int64_t{-1}, int64_t{60001}, INT64_MAX}) {
+    TestDirectory directory;
+    auto parameters = minimal_parameters(directory.path());
+    parameters.emplace_back("shutdown.incident_budget_ms", budget);
+    rclcpp::NodeOptions options;
+    options.parameter_overrides(parameters);
+    EXPECT_THROW((void)std::make_shared<RecorderNode>(options), std::invalid_argument) << budget;
+  }
 }
 
 TEST_F(RecorderNodeTest, RejectsCaptureOwnedMemoryAboveConfiguredBudget)
