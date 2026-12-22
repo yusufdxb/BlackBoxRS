@@ -51,7 +51,7 @@ per-reason ledgers remain authoritative if the reserve itself is exhausted.
 | Payload larger than configured maximum | Reject before arena copy, consume a global sequence, count events and bytes by topic and reason | Explicit single-event gap |
 | Large messages fill the payload arena | Shed tier 3, then 2, then 1 on payload blocks as well as queue depth; the blocks above the tier 1 watermark stay reserved for tier 0 and control events; state is `SHEDDING` | Accounted loss on lower tiers |
 | Tier 0 message lost to a full buffer or its size | Count it in `critical_dropped`, set `SHEDDING`, raise one critical trigger and `HEALTH_STATUS` line per episode (at most one per minute for a topic whose messages exceed the size limit); the Python supervisor emits `capture.native_critical_topic_loss` | Incomplete for a critical topic |
-| Tier 0 message lost to a storage fault or the shutdown cutoff | Count it in `critical_dropped`. A storage fault adds one `HEALTH_STATUS` line; shutdown loss is in `FINAL_STATUS`. Both reach Python as `capture.native_critical_topic_loss`. No native trigger or incident, because the writer has stopped | Incomplete for a critical topic |
+| Tier 0 message lost to a storage fault or the shutdown cutoff | Count it in `critical_dropped`. While running, a storage fault adds one `HEALTH_STATUS` line for this loss. Loss after the stop request, also from a storage fault during the drain, is in `FINAL_STATUS`, which is logged as an error unless the stop was clean. Both reach Python as `capture.native_critical_topic_loss`. No native trigger or incident, because the writer has stopped | Incomplete for a critical topic |
 | Descriptor or payload arena full | Reject newest data, preserve writer-owned oldest event, record count, bytes, sequence range, and time range | Explicit bounded gap |
 | Control reserve full | Increment the sideband control-admission ledger even if a `DROP_EVENT` cannot enter the chronology | Degraded; sideband metadata is authoritative |
 | Topic registry or string arena full | Do not create an untracked subscription; report registry exhaustion | Topic coverage incomplete |
@@ -61,6 +61,8 @@ per-reason ledgers remain authoritative if the reserve itself is exhausted.
 | ROS clock rollback or jump | Preserve steady ordering and emit a clock event with signed ROS evidence | Ordered chronology, anomalous ROS time |
 | Wall-clock adjustment | No effect on ordering or deadlines | No evidence degradation |
 | SIGTERM or SIGINT | Stop admission, drain queued work until the configured cutoff, close and sync, publish clean or incomplete state | Clean only if reconciliation and close succeed |
+| Shutdown deadline passes with a trigger still queued | A trigger inside the window of the open incident joins it and is named in `cutoff_triggers`. Otherwise its record is written and an incident is opened over the segments already on disk, as long as `shutdown.incident_budget_ms` (default 1000) has not run out. Triggers that do not fit are counted in `trigger_intent_lost`. The budget does not bound the stop time, see below | Incident is partial: `post_window_elapsed` is false |
+| Writer thread dies from an exception | Discard and count everything still queued, including an alert raised at stop. Each lost trigger counts in `trigger_intent_lost`, an open incident in `incident_manifest_errors` | Incomplete |
 | SIGKILL or process crash | Leave `.partial.mcap`; recovery accepts only a valid prefix and marks unknown tail loss | Incomplete unless an earlier closed segment is used |
 | Allocation failure at startup | Fail before subscriptions and report configuration/startup error | No session claimed |
 | Runtime allocator failure outside pools | Enter explicit invariant or recorder fault, stop unsafe admission | Incomplete |
@@ -75,6 +77,22 @@ not make an active publisher look dead. Trigger intent has its own bounded write
 command queue when the chronology reserve cannot accept the trigger record. If
 both paths reject it, `trigger_intent_lost` increments and an invariant fault is
 latched.
+
+### Stop time on a slow disk
+
+The budget only decides whether another incident may be started. One that was
+started is finished, and every disk write in it takes as long as the disk needs.
+Measured with injected write delays, 1 MB messages and the default 5 s drain:
+
+| Work after the drain deadline | Extra writes | Stop passes 10 s from about |
+|---|---|---|
+| Open one incident | 29 | 175 ms per write |
+| Save an open incident, then open another | 45 | 110 ms per write |
+
+At 10 s (`capture.native_shutdown_timeout_sec`) the Python supervisor kills the
+recorder. The segment being written then stays a `.partial` file for offline
+recovery, and incidents not yet finalized have no manifest. Raise that timeout
+for slower disks.
 
 ## Deterministic injection
 
