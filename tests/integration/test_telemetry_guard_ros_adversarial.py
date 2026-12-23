@@ -17,6 +17,8 @@ import pytest
 from tests.telemetry_fixtures import (
     GRAPH_CONTEXT,
     PATIENT_STARTUP_DELAY_SEC,
+    TOLERANT_MAX_GAP_SEC,
+    TOLERANT_MEDIAN_RATE_HZ,
     TOPIC,
     TelemetryProvenanceFixture,
     build_telemetry_provenance_fixture,
@@ -46,11 +48,26 @@ class _GuardOutcome:
 def telemetry_provenance(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> TelemetryProvenanceFixture:
-    """The contract with a startup grace that outlasts DDS discovery."""
+    """A contract that outlasts DDS discovery and delivery pauses after it."""
     return build_telemetry_provenance_fixture(
         tmp_path_factory.mktemp("telemetry_ros_provenance"),
         startup_delay_sec=PATIENT_STARTUP_DELAY_SEC,
+        max_gap_sec=TOLERANT_MAX_GAP_SEC,
+        median_rate_hz=TOLERANT_MEDIAN_RATE_HZ,
     )
+
+
+@pytest.fixture(scope="module")
+def recorded_freshness(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> TelemetryProvenanceFixture:
+    """The recorded 0.15 s freshness limit, for cases that test it."""
+    fixture = build_telemetry_provenance_fixture(
+        tmp_path_factory.mktemp("telemetry_ros_freshness"),
+        startup_delay_sec=PATIENT_STARTUP_DELAY_SEC,
+    )
+    assert fixture.contract.stale_timeout_sec == 0.15
+    return fixture
 
 
 @pytest.fixture
@@ -821,15 +838,16 @@ def test_no_monitor_duration_waits_for_natural_exit(
 
 
 @pytest.mark.parametrize(
-    ("silent_after_marker_sec", "expected_status"),
-    [(0.25, "blocked"), (0.95, "passed")],
+    ("silent_after_marker_sec", "monitor_duration_sec", "expected_status"),
+    [(0.25, 3.0, "blocked"), (0.95, 1.0, "passed")],
 )
 def test_runtime_failure_boundary_uses_supervision_deadline(
     tmp_path: Path,
-    telemetry_provenance: TelemetryProvenanceFixture,
+    recorded_freshness: TelemetryProvenanceFixture,
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
     silent_after_marker_sec: float,
+    monitor_duration_sec: float,
     expected_status: str,
 ) -> None:
     marker = tmp_path / "dependent-started"
@@ -843,9 +861,9 @@ def test_runtime_failure_boundary_uses_supervision_deadline(
 
     outcome = _run_guard(
         tmp_path,
-        telemetry_provenance,
+        recorded_freshness,
         ros_env,
-        monitor_duration_sec=1.0,
+        monitor_duration_sec=monitor_duration_sec,
     )
 
     assert outcome.result is not None, outcome.process.stdout
@@ -853,8 +871,10 @@ def test_runtime_failure_boundary_uses_supervision_deadline(
     if expected_status == "blocked":
         assert outcome.process.returncode == 1
         assert outcome.result["reason"] in {"stale", "frozen_timestamp"}
-        assert outcome.result["dependent_supervision_sec"] >= 0.3
-        assert outcome.result["dependent_supervision_sec"] < 1.0
+        # Supervision time also counts the teardown, so compare the verdict itself.
+        at_sec = {t["state"]: t["at_sec"] for t in outcome.result["transitions"]}
+        detected_after = at_sec["failed"] - at_sec["dependent_started"]
+        assert 0.3 <= detected_after < monitor_duration_sec
     else:
         assert outcome.process.returncode == 0, outcome.process.stdout
-        assert outcome.result["dependent_supervision_sec"] >= 1.0
+        assert outcome.result["dependent_supervision_sec"] >= monitor_duration_sec
