@@ -988,6 +988,9 @@ def test_failure_after_the_supervision_deadline_does_not_block(
 
     So this is not a rerun of a failed test: a load gap spoils some attempts,
     while a guard with a late deadline or a tighter limit spoils every one.
+    That catches constant faults only. A guard that is wrong in some runs can
+    pass by a later attempt. The printed attempt count (pytest -rP) shows that
+    attempts were spoiled, but not whether load or the guard spoiled them.
     """
     attempts = []
     for index in range(10):
@@ -1023,5 +1026,6 @@ def test_failure_after_the_supervision_deadline_does_not_block(
         ended_after = (ended - started).total_seconds()
         attempts.append(f"passed, ended after {ended_after:.3f}s")
         if ended_after < 1.15:
+            print(f"attempts used: {len(attempts)} of 10")
             return
     pytest.fail(f"no attempt passed and ended at the deadline: {attempts}")

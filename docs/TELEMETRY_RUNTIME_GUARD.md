@@ -103,10 +103,17 @@ it was 0 of 25 for each.
 The measured rate is the rate at which the guard receives messages, not the rate
 at which they are sent. The guard's queue holds one message, as in the recorded
 contract. If the guard gets too little CPU time to read each message before the
-next one arrives, the older one can be lost, and the rate looks lower than it is. In
-the worst of 48 launches on a machine short of CPU, 20 messages per second were
-sent and 16.5 received. The GO2 contract blocks below 15, so a machine under
-heavy load can make the guard report `below_rate` for a healthy stream.
+next one arrives, the older one can be lost, and the rate looks lower than it is.
+In the worst of 48 instrumented launches on a machine short of CPU, 20 messages
+per second were sent and 16.5 received. It can be much worse: in another run
+under load the guard measured 4.5 Hz from a publisher set to 20 Hz. That run did
+not record what was really sent, and it is unexplained. The GO2 contract blocks
+below 15, so a machine under heavy load can make the guard report `below_rate`
+for a healthy stream.
+
+`stale` and `below_rate` are not only launch refusals. They apply during
+supervision too, so a false one stops a dependent that is already running. Plan
+for that stop if stopping the dependent has consequences of its own.
 
 The ROS tests and the public demo use a contract with a 15 second grace, which
 makes their verdicts much less dependent on discovery speed. It is no guarantee:
