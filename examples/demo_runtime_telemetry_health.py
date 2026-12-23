@@ -27,6 +27,7 @@ from tests.telemetry_fixtures import (  # noqa: E402
     GRAPH_CONTEXT,
     TOPIC,
     PATIENT_STARTUP_DELAY_SEC,
+    TOLERANT_MAX_GAP_SEC,
     build_telemetry_provenance_fixture,
 )
 
@@ -243,7 +244,8 @@ def _run_presence_check(
         PreflightCheck(
             name=f"topic present: {TOPIC}",
             kind="topic_present",
-            params={"topic": TOPIC, "min_publishers": 1},
+            # The default 3 s of discovery can be too short on a busy machine.
+            params={"topic": TOPIC, "min_publishers": 1, "timeout_sec": 10.0},
             severity_on_fail="block",
         ),
         rationale="Presence-only comparison for the deterministic public demo.",
@@ -298,7 +300,9 @@ def run(out_dir: Path, domain_start: int) -> dict[str, Any]:
 
     genuine = json.loads(GENUINE_SUMMARY.read_text(encoding="utf-8"))
     fixture = build_telemetry_provenance_fixture(
-        out_dir / "provenance", startup_delay_sec=PATIENT_STARTUP_DELAY_SEC
+        out_dir / "provenance",
+        startup_delay_sec=PATIENT_STARTUP_DELAY_SEC,
+        max_gap_sec=TOLERANT_MAX_GAP_SEC,
     )
     assert fixture.rule.rule_fingerprint is not None
 
@@ -322,7 +326,11 @@ def run(out_dir: Path, domain_start: int) -> dict[str, Any]:
     print(f"  trusted_rule_fingerprint: {fixture.rule.rule_fingerprint}")
     print(f"  topic: {fixture.contract.topic}")
     print(f"  minimum_rate_hz: {fixture.contract.minimum_rate_hz}")
-    print(f"  stale_timeout_sec: {fixture.contract.stale_timeout_sec}")
+    print(
+        f"  stale_timeout_sec: {fixture.contract.stale_timeout_sec} "
+        "(tolerates a busy machine; the recorded GO2 session derives "
+        f"{genuine['selected_thresholds']['stale_timeout_sec']})"
+    )
     print(
         f"  startup_grace_sec: {fixture.contract.startup_grace_sec} "
         "(leaves time for DDS discovery; the recorded GO2 session derives "

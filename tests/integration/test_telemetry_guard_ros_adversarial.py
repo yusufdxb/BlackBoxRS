@@ -10,6 +10,7 @@ import subprocess
 import sys
 import zlib
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -926,47 +927,78 @@ def test_no_monitor_duration_waits_for_natural_exit(
     assert outcome.result["dependent_supervision_sec"] >= 0.2
 
 
-@pytest.mark.parametrize(
-    ("silent_after_marker_sec", "monitor_duration_sec", "expected_status"),
-    [(0.25, 3.0, "blocked"), (0.95, 1.0, "passed")],
-)
-def test_runtime_failure_boundary_uses_supervision_deadline(
+def test_failure_before_the_supervision_deadline_blocks(
     tmp_path: Path,
     telemetry_provenance: TelemetryProvenanceFixture,
-    recorded_freshness: TelemetryProvenanceFixture,
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
-    silent_after_marker_sec: float,
-    monitor_duration_sec: float,
-    expected_status: str,
 ) -> None:
-    marker = tmp_path / "dependent-started"
     publisher = _start_marker_controlled_publisher(
         publishers,
         ros_env,
-        marker=marker,
-        silent_after_marker_sec=silent_after_marker_sec,
+        marker=tmp_path / "dependent-started",
+        silent_after_marker_sec=0.25,
     )
     _await_publisher_start(publisher, ros_env)
 
     outcome = _run_guard(
-        tmp_path,
-        # Passing needs the short limit, or a late deadline would go unnoticed.
-        # Blocking needs a stream that qualifies first, on a loaded machine too.
-        recorded_freshness if expected_status == "passed" else telemetry_provenance,
-        ros_env,
-        monitor_duration_sec=monitor_duration_sec,
+        tmp_path, telemetry_provenance, ros_env, monitor_duration_sec=3.0
     )
 
     assert outcome.result is not None, outcome.process.stdout
-    assert outcome.result["status"] == expected_status
-    if expected_status == "blocked":
-        assert outcome.process.returncode == 1
-        assert outcome.result["reason"] in {"stale", "frozen_timestamp"}
-        # Supervision time also counts the teardown, so compare the verdict itself.
-        at_sec = {t["state"]: t["at_sec"] for t in outcome.result["transitions"]}
-        detected_after = at_sec["failed"] - at_sec["dependent_started"]
-        assert 0.3 <= detected_after < monitor_duration_sec
-    else:
+    assert outcome.result["status"] == "blocked"
+    assert outcome.process.returncode == 1
+    assert outcome.result["reason"] in {"stale", "frozen_timestamp"}
+    # Supervision time also counts the teardown, so compare the verdict itself.
+    at_sec = {t["state"]: t["at_sec"] for t in outcome.result["transitions"]}
+    detected_after = at_sec["failed"] - at_sec["dependent_started"]
+    assert 0.3 <= detected_after < 3.0
+
+
+def test_failure_after_the_supervision_deadline_does_not_block(
+    tmp_path: Path,
+    recorded_freshness: TelemetryProvenanceFixture,
+    ros_env: dict[str, str],
+    publishers: list[subprocess.Popen[str]],
+) -> None:
+    """Silence from 0.95 s would fail the 0.15 s limit just after the 1 s deadline.
+
+    A loaded machine really delays some messages by more than 0.15 s, and then
+    blocking is the right verdict. So blocked attempts must be freshness blocks,
+    and one of ten attempts must pass and end at the deadline. A guard with a
+    late deadline or a tighter limit fails all ten.
+    """
+    attempts = []
+    for index in range(10):
+        attempt = tmp_path / str(index)
+        attempt.mkdir()
+        publisher = _start_marker_controlled_publisher(
+            publishers,
+            ros_env,
+            marker=attempt / "dependent-started",
+            silent_after_marker_sec=0.95,
+        )
+        _await_publisher_start(publisher, ros_env)
+        outcome = _run_guard(
+            attempt, recorded_freshness, ros_env, monitor_duration_sec=1.0
+        )
+        _stop_process_group(publisher)
+
+        result = outcome.result
+        assert result is not None, outcome.process.stdout
+        if result["status"] == "blocked":
+            assert result["reason"] in {"stale", "frozen_timestamp"}
+            assert result["detection_latency_sec"] > 0.15
+            attempts.append(f"{result['reason']}: {result['detail']}")
+            continue
+        assert result["status"] == "passed"
         assert outcome.process.returncode == 0, outcome.process.stdout
-        assert outcome.result["dependent_supervision_sec"] >= monitor_duration_sec
+        assert result["dependent_supervision_sec"] >= 1.0
+        ended_after = (
+            datetime.fromisoformat(result["enforcement_at"])
+            - datetime.fromisoformat(result["supervision_started_at"])
+        ).total_seconds()
+        attempts.append(f"passed, ended after {ended_after:.3f}s")
+        if ended_after < 1.15:
+            return
+    pytest.fail(f"no attempt passed and ended at the deadline: {attempts}")

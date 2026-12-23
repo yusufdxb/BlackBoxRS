@@ -53,10 +53,10 @@ fields are asserted by `tests/integration/test_public_telemetry_health_demo.py`.
 | 72-82 s | Show the nearby 18.75 Hz result. | “A selected nearby healthy stream completes one full second of post-launch supervision.” |
 | 82-90 s | Show the linked attack results and limitations. | “Remapping, declared-label mismatch, provenance, and process escape were tested separately. This remains aggregate-topic liveness, not payload semantics or field safety.” |
 
-The demo contract allows 15 seconds for the first message, so that DDS discovery
-on a busy machine does not decide the result. The contract derived from the
-recorded GO2 session allows 0.5 seconds. The demo prints both. The other
-thresholds are the same. See "Startup limit" in
+The demo contract allows 15 seconds for the first message and gaps of up to 1
+second, so that a busy machine does not decide the result. The contract derived
+from the recorded GO2 session allows 0.5 and 0.15 seconds. The demo prints both.
+The 15 Hz minimum rate is the same. See "Startup limit" in
 [TELEMETRY_RUNTIME_GUARD.md](TELEMETRY_RUNTIME_GUARD.md).
 
 The dependent is only a Python marker writer followed by sleep. The demo does
