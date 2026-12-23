@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -135,7 +136,21 @@ def _start_pose_publisher(
         start_new_session=True,
     )
     publishers.append(process)
+    _await_ready_line(process)
     return process
+
+
+def _await_ready_line(process: subprocess.Popen[str]) -> None:
+    """Wait until the publisher has finished its costly start.
+
+    Starting a process next to a running guard takes CPU from both and leaves
+    gaps in the traffic that is being judged.
+    """
+    assert process.stdout is not None
+    readable, _, _ = select.select([process.stdout], [], [], _PATIENCE_SEC)
+    assert readable, "publisher did not become ready"
+    line = process.stdout.readline()
+    assert line == "ready\n", line + process.stdout.read()
 
 
 def _start_string_publisher(
@@ -483,26 +498,57 @@ def test_correct_traffic_under_mismatched_declared_context_label_is_refused(
     assert not outcome.dependent_marker.exists()
 
 
-def test_recorded_startup_grace_fails_closed_without_a_first_message(
+def test_recorded_startup_grace_is_kept_and_not_spent_by_the_guard(
     tmp_path: Path,
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
 ) -> None:
-    """The contract derived from the recorded session waits 0.5 s, no longer."""
+    """The recorded contract waits 0.5 s, and most of that is left for waiting.
+
+    The clock also runs while the guard sets up its own node. A guard that got
+    slower there would block every healthy stream under this contract, and the
+    other tests, with their long grace, would not notice.
+    """
     recorded = build_telemetry_provenance_fixture(tmp_path / "recorded")
     assert recorded.contract.startup_grace_sec == 0.5
     _start_pose_publisher(publishers, ros_env, startup_delay_sec=4 * _PATIENCE_SEC)
 
+    # A loaded machine makes some attempts slow (setup above 0.3 s in 70 of 195
+    # runs of the worst measured series), a slow guard makes all of them slow. So
+    # one good attempt is enough, and 20 bad ones are not chance.
+    attempts = []
+    for index in range(20):
+        result = _assert_blocked_without_dependent(
+            _run_guard(tmp_path / str(index), recorded, ros_env)
+        )
+        # Which of the two depends on whether DDS discovery finished in time.
+        # Both block. See "Startup limit" in TELEMETRY_RUNTIME_GUARD.md.
+        assert result["reason"] in {"no_publisher", "startup_timeout"}
+        assert result["observed_messages"] == 0
+        assert result["detail"] == "no message within 0.500s"
+        assert result["detection_latency_sec"] > 0.5
+        setup_sec = result["transitions"][0]["at_sec"]
+        attempts.append((setup_sec, result["detection_latency_sec"]))
+        if setup_sec < 0.3 and result["detection_latency_sec"] < 1.0:
+            return
+    pytest.fail(f"(setup, verdict) in seconds after the clock started: {attempts}")
+
+
+def test_present_but_silent_publisher_is_not_reported_as_missing(
+    tmp_path: Path,
+    telemetry_provenance: TelemetryProvenanceFixture,
+    ros_env: dict[str, str],
+    publishers: list[subprocess.Popen[str]],
+) -> None:
+    _start_pose_publisher(publishers, ros_env, startup_delay_sec=4 * _PATIENCE_SEC)
+
     result = _assert_blocked_without_dependent(
-        _run_guard(tmp_path, recorded, ros_env)
+        _run_guard(tmp_path, telemetry_provenance, ros_env)
     )
 
-    # Known limit: which of the two it says depends on whether DDS discovery
-    # finished inside the grace. Both block. See TELEMETRY_RUNTIME_GUARD.md.
-    assert result["reason"] in {"no_publisher", "startup_timeout"}
+    assert result["reason"] == "startup_timeout"
+    assert result["structural"]["compatible_publisher_count"] == 1
     assert result["observed_messages"] == 0
-    # Not before the grace, and not on some other, longer timeout.
-    assert 0.5 < result["detection_latency_sec"] < 10.0
 
 
 def test_same_topic_with_wrong_type_is_blocked(

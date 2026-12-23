@@ -77,6 +77,8 @@ def main() -> int:
     rclpy.init()
     node = rclpy.create_node("telemetry_health_test_publisher")
     publisher = node.create_publisher(PoseStamped, args.topic, qos)
+    # Tells a waiting parent that imports and DDS setup are behind us.
+    print("ready", flush=True)
     started = time.monotonic()
     next_publish = started + args.startup_delay_sec
     sent = 0

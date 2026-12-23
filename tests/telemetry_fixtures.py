@@ -56,7 +56,7 @@ OFFERED_QOS = {
 RECORDED_STARTUP_DELAY_SEC = 0.158142077
 # Derives a 15 s grace, for ROS cases that are not about startup. DDS discovery
 # alone can take longer than 0.5 s, and the guard then reports "no_publisher"
-# for a publisher that exists. With 15 s such a verdict means what it says.
+# for a publisher that exists. 15 s is far more than discovery normally needs.
 PATIENT_STARTUP_DELAY_SEC = 5.0
 RECORDED_MAX_GAP_SEC = 0.070847572
 RECORDED_MEDIAN_RATE_HZ = 18.756079021048965

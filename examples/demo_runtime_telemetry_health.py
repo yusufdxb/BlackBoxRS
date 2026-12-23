@@ -325,7 +325,7 @@ def run(out_dir: Path, domain_start: int) -> dict[str, Any]:
     print(f"  stale_timeout_sec: {fixture.contract.stale_timeout_sec}")
     print(
         f"  startup_grace_sec: {fixture.contract.startup_grace_sec} "
-        "(outlasts DDS discovery; the recorded GO2 session derives "
+        "(leaves time for DDS discovery; the recorded GO2 session derives "
         f"{genuine['selected_thresholds']['startup_grace_sec']})"
     )
 
