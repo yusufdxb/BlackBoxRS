@@ -394,3 +394,20 @@ diagrams suggesting so.
 - **Still inferred**: live Jetson sysfs / tegrastats values,
   multi-host ROS 2 scenarios, behaviour under ROS distros other than
   Humble.
+
+## Overview, formerly on the front page
+
+```mermaid
+flowchart TD
+    R["Robot topics and host load"] --> D["Daemon: seven anomaly detectors, rotating log"]
+    B["Recorded rosbag2"] --> D2["replay-bag: same detectors, offline"]
+    D --> I["Incident bundle: timeline, evidence, likely cause, checksums"]
+    D2 --> I
+    I --> H["You read report.md"]
+    I --> P["Adopted rule"]
+    P --> F["preflight: blocks a launch that would repeat the failure"]
+```
+
+New bundles carry a `manifest.json` with checksums, so later changes are detected. The recorder is written in Python; a C++ capture backend is available but off by default ([status](native_capture_promotion_gate.md)). Full design: [docs/ARCHITECTURE.md](ARCHITECTURE.md).
+
+**Correction, 2026-12-23:** `replay-bag` runs the silent-topic detector only ([code](../blackboxrs/recording/bag_replay.py)), not all seven detectors as drawn above.

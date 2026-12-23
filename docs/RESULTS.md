@@ -6,7 +6,7 @@ Evidence from the recorded GO2 bag, and the committed example bundles. Component
 
 The offline replay path has been run against a genuine `rosbag2` recording from a physical Unitree GO2 (not simulation): `/utlidar/robot_pose`, `/utlidar/imu`, `/utlidar/cloud`, `/gnss`, `/multiplestate`, about 94k messages over a 330-second recording. Played untouched, it replays clean end to end (zero anomalies), so the detectors do not invent failures. Inject a `/utlidar/robot_pose` dropout into an otherwise-real window and the real `DeadTopicDetector` finds it from bag timing alone.
 
-The path validated here is record-then-replay on recorded GO2 data, run off to the side of the robot's stack rather than inside its control loop. See [VALIDATION.md](VALIDATION.md) for the evidence by component and [README limitations](../README.md#limitations) for scope.
+The path validated here is record-then-replay on recorded GO2 data, run off to the side of the robot's stack rather than inside its control loop. See [VALIDATION.md](VALIDATION.md) for the evidence by component and [the limitations](VALIDATION.md#limitations) for scope.
 
 Reproduce it against your own recording (the source bag is ~680&nbsp;MB and is not checked in):
 
@@ -104,3 +104,9 @@ robot-blackbox incident build --since 5m
 ```
 
 You read `report.md`. The likely cause is named with a confidence score, and every claim in it links straight to the evidence file that backs it (`events.jsonl#L11`, `triggers.json#trg_df6aa081`). One command converts the incident into a `PreventionRule`, and `robot-blackbox preflight` fires that rule before the next launch.
+
+## Best evidence, and what it does not show
+
+**Best evidence: a real Unitree GO2 recording, about 94k messages over 330 s, replayed offline.** The clean recording raised no anomaly. When the robot's pose topic was cut out of it artificially, the loss was reported after the configured 3.0 s.
+
+Not shown: capture on a robot during a real failure. The dropout was injected, the recording was replayed on a desktop, and detector error rates come from synthetic data.

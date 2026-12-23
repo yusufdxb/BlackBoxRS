@@ -136,3 +136,11 @@ continues until telemetry failure or natural dependent exit. Result files are
 written atomically and contain timestamps for guard start, qualification start
 and completion, dependent launch, supervision start and end, dependent exit,
 enforcement, and completion.
+
+## Summary: stopping a program when its data stops (experimental)
+
+The runtime guard starts a program only when a topic it depends on is healthy, and stops it when messages stop arriving, come too slowly, or carry timestamps that no longer advance. The limits for one topic were derived from the GO2 recording. In a desktop ROS 2 test with selected cases, the guard admitted 6 of 6 healthy conditions and blocked 7 of 7 faulty ones.
+
+It checks that data arrives, not that it is correct, and it cannot tell which robot the data comes from. The limits come from a single session, and it has never guarded a live robot.
+
+**Evidence status: stale.** The run on the GO2 recording was made at commit `ec6a902`. The code has changed since, and the run has not been repeated. Exact scope: [guard boundary](TELEMETRY_RUNTIME_GUARD.md); results: [report](EXPERIENCE_DERIVED_RUNTIME_CONTRACTS.md#11-results).
