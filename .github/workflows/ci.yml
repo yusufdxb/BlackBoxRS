@@ -490,9 +490,10 @@ jobs:
           assert result["stability"]["sample_count"] > 0
           PY
 
-      # The recorder's own records reach 4096 bytes about 0.5 s after it is ready,
-      # and 131072 only after about 12 s. The messages reach 131072 in about
-      # 0.3 s, so the fault comes after the publisher has matched.
+      # The byte limit applies to each segment. The recorder's own records reach
+      # 4096 bytes within about 0.5 s, but a segment is closed after 5 s and then
+      # holds only about 40 KB of them. So the messages cause the fault at 131072,
+      # about 0.3 s after they start, however late the publisher is.
       - name: Run deterministic storage-fault smoke
         run: |
           . /opt/ros/humble/setup.sh
@@ -520,8 +521,17 @@ jobs:
           assert result["validity"]["valid"], result["validity"]["errors"]
           assert result["storage"]["errors"] > 0
           assert result["lifecycle"]["final_status_state"] != "STOPPED_CLEAN"
-          assert result["counters"]["durable"] is None
-          assert result["storage"]["partial_segments"] > 0 or result["storage"]["segments"] > 0
+          # A segment closed before the fault proves nothing about the fault.
+          assert result["storage"]["partial_segments"] > 0
+          # The harness clears "durable" after an unclean stop, so check the
+          # count the recorder itself reported.
+          counters = result["counters"]
+          assert counters["durable"] is None
+          assert counters["durable_observed_lower_bound"] < counters["committed"], counters
+          # A faulted recorder admits nothing new. Only what was queued may stay
+          # unwritten, plus one record being written and one being admitted.
+          unwritten = counters["admitted"] - counters["committed"]
+          assert unwritten <= result["queue"]["peak_depth"] + 2, (counters, result["queue"])
           PY
 
       - name: Upload native benchmark smoke artifact
