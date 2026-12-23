@@ -994,10 +994,12 @@ def test_failure_after_the_supervision_deadline_does_not_block(
         assert result["status"] == "passed"
         assert outcome.process.returncode == 0, outcome.process.stdout
         assert result["dependent_supervision_sec"] >= 1.0
-        ended_after = (
-            datetime.fromisoformat(result["enforcement_at"])
-            - datetime.fromisoformat(result["supervision_started_at"])
-        ).total_seconds()
+        started, ended = (
+            # Python 3.10 does not parse a trailing "Z".
+            datetime.fromisoformat(str(result[key]).replace("Z", "+00:00"))
+            for key in ("supervision_started_at", "enforcement_at")
+        )
+        ended_after = (ended - started).total_seconds()
         attempts.append(f"passed, ended after {ended_after:.3f}s")
         if ended_after < 1.15:
             return
