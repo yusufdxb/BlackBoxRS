@@ -317,7 +317,11 @@ terminal state and a nonzero storage-error count. Recorder callback-received
 accounting must still reconcile. Publisher-to-callback DDS delivery equality is
 not a validity condition after an intentional fail-stop because the writer may
 fault before discovery or workload start; the artifact records that limitation
-as a warning. Ordinary runs require `STOPPED_CLEAN`. Injection options do not
+as a warning. The publisher must still have matched the recorder's subscription,
+so choose a byte limit that the recorder's own records do not reach first. The
+limit applies to each segment, and those records take about 40 KB in a segment
+of the default 5 s. After a fault the recorder keeps an existing subscription to
+count what it drops, but it admits nothing and adds no subscription. Ordinary runs require `STOPPED_CLEAN`. Injection options do not
 override an external parameter file.
 
 Results conform to `scripts/native_capture_benchmark.schema.json` and use schema

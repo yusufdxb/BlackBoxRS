@@ -69,6 +69,33 @@ def test_expected_storage_fault_accepts_incomplete_exit_and_skips_dds_gate() -> 
     )
 
 
+def test_final_status_outranks_a_segment_that_closed_before_the_fault() -> None:
+    status = {"received": 227, "storage_errors": 3}
+    sidecar = {"received": 11, "storage_errors": 0, "admitted": 11}
+
+    def counter(quality: dict[str, int] | None, name: str) -> int | float | None:
+        return benchmark._session_counter(quality, status, sidecar, name)
+
+    assert counter(None, "received") == 227
+    assert counter(None, "storage_errors") == 3
+    assert counter(None, "admitted") == 11
+    assert counter({"received": 230}, "received") == 230
+
+
+def test_failed_run_prints_its_validity_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    artifact = {"validity": {"valid": False, "errors": ["first reason", "second reason"]}}
+    monkeypatch.setattr(benchmark, "run", lambda _args: artifact)
+    monkeypatch.setattr("sys.argv", ["native_capture_benchmark.py"])
+
+    assert benchmark.main() == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["valid"] is False
+    assert "validity error: first reason" in captured.err
+    assert "validity error: second reason" in captured.err
+
+
 def test_native_partial_segment_preserves_retained_counts_but_nulls_session_totals() -> None:
     serialized_retained = 73
     serialized_retained_bytes = 8192
