@@ -490,6 +490,9 @@ jobs:
           assert result["stability"]["sample_count"] > 0
           PY
 
+      # The recorder's own records reach 4096 bytes about 0.5 s after it is ready,
+      # and 131072 only after about 12 s. The messages reach 131072 in about
+      # 0.3 s, so the fault comes after the publisher has matched.
       - name: Run deterministic storage-fault smoke
         run: |
           . /opt/ros/humble/setup.sh
@@ -498,10 +501,10 @@ jobs:
             --scenario custom \
             --topics 1 \
             --rate 200 \
-            --payload-bytes 256 \
+            --payload-bytes 2048 \
             --duration-sec 1 \
             --discovery-warmup-sec 1 \
-            --fail-after-bytes 4096 \
+            --fail-after-bytes 131072 \
             --expect-storage-fault \
             --output artifacts/native_capture_storage_fault_smoke.json
           python3 - <<'PY'

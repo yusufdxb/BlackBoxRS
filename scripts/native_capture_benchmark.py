@@ -20,6 +20,7 @@ import shutil
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -534,6 +535,25 @@ def _first_number(source: dict[str, Any] | None, *paths: tuple[str, ...]) -> int
 
 def _coalesce(*values: int | float | None) -> int | float | None:
     return next((value for value in values if value is not None), None)
+
+
+def _session_counter(
+    capture_quality: dict[str, Any] | None,
+    status: dict[str, Any] | None,
+    last_sidecar: dict[str, Any] | None,
+    name: str,
+) -> int | float | None:
+    """Read one session counter from the most complete source that has it.
+
+    After a storage fault there is no capture quality record. The last sidecar
+    then describes a segment that closed before the fault, so its counters are
+    older than those of the final status.
+    """
+    return _coalesce(
+        _first_number(capture_quality, (name,)),
+        _first_number(status, (name,), ("counters", name)),
+        _first_number(last_sidecar, (name,), ("counts", name)),
+    )
 
 
 def _capture_exit_is_acceptable(exit_code: int | None, expect_storage_fault: bool) -> bool:
@@ -1449,21 +1469,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if isinstance(actual_duration, (int, float)) and actual_duration > 0
         else args.duration_sec
     )
-    received = _coalesce(
-        _first_number(capture_quality, ("received",)),
-        _first_number(final_sidecar, ("received",), ("counts", "received")),
-        _first_number(status, ("received",), ("counters", "received")),
-    )
-    admitted = _coalesce(
-        _first_number(capture_quality, ("admitted",)),
-        _first_number(final_sidecar, ("admitted",), ("counts", "admitted")),
-        _first_number(status, ("admitted",), ("counters", "admitted")),
-    )
-    committed = _coalesce(
-        _first_number(capture_quality, ("committed",)),
-        _first_number(final_sidecar, ("committed",), ("counts", "committed")),
-        _first_number(status, ("committed",), ("counters", "committed")),
-    )
+    received = _session_counter(capture_quality, status, final_sidecar, "received")
+    admitted = _session_counter(capture_quality, status, final_sidecar, "admitted")
+    committed = _session_counter(capture_quality, status, final_sidecar, "committed")
     durable_observed = _coalesce(
         _first_number(capture_quality, ("durable",)),
         _first_number(status, ("durable",), ("counters", "durable")),
@@ -1479,15 +1487,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "only a periodic durable lower bound was observed; no STOPPED_CLEAN status made the "
             "final durable count authoritative"
         )
-    dropped = _coalesce(
-        _first_number(capture_quality, ("dropped",)),
-        _first_number(final_sidecar, ("dropped",), ("counts", "dropped")),
-        _first_number(status, ("dropped",), ("counters", "dropped")),
-    )
+    dropped = _session_counter(capture_quality, status, final_sidecar, "dropped")
     dropped_bytes = _coalesce(
         _first_number(capture_quality, ("bytes_dropped",)),
-        _first_number(final_sidecar, ("bytes_dropped",), ("bytes", "dropped")),
         _first_number(status, ("dropped_bytes",), ("counters", "dropped_bytes")),
+        _first_number(final_sidecar, ("bytes_dropped",), ("bytes", "dropped")),
     )
     drop_breakdown = status.get("drop_breakdown") if status else None
     serialized_dropped = None
@@ -1584,10 +1588,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if isinstance(retention_evicted_bytes, int)
         else None
     )
-    storage_errors = _coalesce(
-        _first_number(capture_quality, ("storage_errors",)),
-        _first_number(final_sidecar, ("storage_errors",)),
-        _first_number(status, ("storage_errors",)),
+    storage_errors = _session_counter(
+        capture_quality, status, final_sidecar, "storage_errors"
     )
 
     if sent == 0:
@@ -1880,6 +1882,8 @@ def main() -> int:
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     print(json.dumps({"output": str(args.output), "valid": artifact["validity"]["valid"]}))
+    for error in artifact["validity"]["errors"]:
+        print(f"validity error: {error}", file=sys.stderr)
     return 0 if artifact["validity"]["valid"] else 1
 
 
