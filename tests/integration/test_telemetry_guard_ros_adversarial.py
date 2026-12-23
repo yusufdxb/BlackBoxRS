@@ -963,10 +963,16 @@ def test_failure_after_the_supervision_deadline_does_not_block(
 ) -> None:
     """Silence from 0.95 s would fail the 0.15 s limit just after the 1 s deadline.
 
-    A loaded machine really delays some messages by more than 0.15 s, and then
-    blocking is the right verdict. So blocked attempts must be freshness blocks,
-    and one of ten attempts must pass and end at the deadline. A guard with a
-    late deadline or a tighter limit fails all ten.
+    Rule: up to ten attempts, and the first good one ends the test.
+    - Good: the guard passes the stream and ends within 0.15 s of the deadline.
+    - Tolerated: it blocks for freshness, with a measured gap above 0.15 s. On a
+      loaded machine such gaps are real, and blocking is then the right verdict.
+      Passing but ending later than that is tolerated too.
+    - Anything else fails at once: another reason, a smaller gap, an early end.
+    - Ten attempts without a good one fail.
+
+    So this is not a rerun of a failed test: a load gap spoils some attempts,
+    while a guard with a late deadline or a tighter limit spoils every one.
     """
     attempts = []
     for index in range(10):
