@@ -100,6 +100,14 @@ loaded machine with a reliable publisher of queue depth 10: 8 of 50 launches in
 one series and 4 of 50 in another, against 0 of 100 with depth 1. Without load
 it was 0 of 25 for each.
 
+The measured rate is the rate at which the guard receives messages, not the rate
+at which they are sent. The guard's queue holds one message, as in the recorded
+contract. If the guard gets too little CPU time to read each message before the
+next one arrives, the older one can be lost, and the rate looks lower than it is. In
+the worst of 48 launches on a machine short of CPU, 20 messages per second were
+sent and 16.5 received. The GO2 contract blocks below 15, so a machine under
+heavy load can make the guard report `below_rate` for a healthy stream.
+
 The ROS tests and the public demo use a contract with a 15 second grace, which
 makes their verdicts much less dependent on discovery speed. It is no guarantee:
 under heavy load, two simultaneous runs reported `no_publisher` even after 15

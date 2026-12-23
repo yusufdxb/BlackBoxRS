@@ -251,7 +251,16 @@ def _run_guard(
     extra_dependent_args: Sequence[str] = (),
     dependent_command: Sequence[str] | None = None,
     preseed_success: bool = False,
+    dependent_ends_itself: bool = False,
 ) -> _GuardOutcome:
+    """Run the guard once.
+
+    With ``dependent_ends_itself`` there is no monitor duration: the dependent
+    writes its marker, runs on for 0.35 s and exits. A fixed duration can end
+    before a slow machine has started the dependent's Python.
+    """
+    if dependent_ends_itself:
+        monitor_duration_sec = None
     result_path = tmp_path / "guard-result.json"
     if preseed_success:
         result_path.parent.mkdir(parents=True, exist_ok=True)
@@ -263,7 +272,7 @@ def _run_guard(
     dependent_source = (
         "from pathlib import Path;import time;"
         f"Path({str(marker)!r}).write_text('started',encoding='utf-8');"
-        "time.sleep(30)"
+        f"time.sleep({0.35 if dependent_ends_itself else 30})"
     )
     command = [
         sys.executable,
@@ -434,7 +443,9 @@ def test_correct_topic_type_compatible_qos_and_declared_label_starts_dependent(
     publisher = _start_pose_publisher(publishers, ros_env)
     _await_publisher_start(publisher, ros_env)
 
-    outcome = _run_guard(tmp_path, telemetry_provenance, ros_env)
+    outcome = _run_guard(
+        tmp_path, telemetry_provenance, ros_env, dependent_ends_itself=True
+    )
 
     assert outcome.process.returncode == 0, outcome.process.stdout
     assert outcome.result is not None
@@ -642,7 +653,9 @@ def test_one_healthy_and_one_stale_publisher_passes_on_aggregate_traffic(
     _await_publisher_start(healthy, ros_env)
     assert stale.poll() is None
 
-    outcome = _run_guard(tmp_path, telemetry_provenance, ros_env)
+    outcome = _run_guard(
+        tmp_path, telemetry_provenance, ros_env, dependent_ends_itself=True
+    )
 
     assert outcome.process.returncode == 0, outcome.process.stdout
     assert outcome.result is not None
@@ -717,7 +730,9 @@ def test_one_publisher_disappears_but_aggregate_traffic_remains_healthy(
     )
     _await_publisher_start(healthy, ros_env)
 
-    outcome = _run_guard(tmp_path, telemetry_provenance, ros_env)
+    outcome = _run_guard(
+        tmp_path, telemetry_provenance, ros_env, dependent_ends_itself=True
+    )
 
     assert outcome.process.returncode == 0, outcome.process.stdout
     assert outcome.result is not None
