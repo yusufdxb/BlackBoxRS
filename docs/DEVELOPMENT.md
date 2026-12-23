@@ -153,3 +153,58 @@ graph TD
 
     IncidentDir --> Rules
 ```
+
+## Try it in a minute
+
+No robot and no ROS 2 needed, only Python 3.10 or newer.
+
+```bash
+git clone https://github.com/yusufdxb/BlackBoxRS.git
+cd BlackBoxRS
+python3 -m venv .venv && .venv/bin/pip install -q -e .
+
+# 1. Read the incident report built from the GO2 recording with the injected dropout
+.venv/bin/robot-blackbox incident show examples/incidents/inc_real_hw_bag_pose_dropout
+
+# 2. Go from a recorded failure to a blocked launch
+.venv/bin/python examples/demo_replay_prevention_loop.py
+```
+
+The report names the lost topic and links each claim to a line of evidence:
+
+```text
+Topic /utlidar/robot_pose stopped emitting messages.
+- message: Topic /utlidar/robot_pose has been silent for 3.0s (timeout 3.0s)
+- source: events.jsonl#L2231
+```
+
+The second command replays a small generated recording, adopts the check derived from it, and tests that check on two launches (shortened):
+
+```text
+[3/5] Proving the matching bad launch condition is blocked
+[  BLOCK] topic_present      /die has 0 publisher(s); expected >= 1.
+[4/5] Proving a nearby valid launch condition passes
+[   PASS] topic_present      /die has 1 publisher(s) (>= 1).
+```
+
+The ROS graph is simulated in this demo. The bundled example incidents predate checksums, so they can be read but not adopted as rules; the demo builds a fresh one.
+
+## Use it on a robot
+
+`./setup.sh` installs into `.venv` and creates `~/.blackboxrs`. With ROS 2 Humble sourced:
+
+```bash
+source .venv/bin/activate
+robot-blackbox init
+robot-blackbox start --foreground      # leave running; use a second terminal for the rest
+
+# after a failure
+robot-blackbox incident build --since 5m
+BUNDLE=$(ls -d ~/.blackboxrs/incidents/inc_* | tail -1)
+robot-blackbox incident show "$BUNDLE"
+robot-blackbox incident verify "$BUNDLE"
+robot-blackbox prevention adopt --from-incident "$BUNDLE"
+robot-blackbox preflight               # before the next launch
+```
+
+If no failure was recorded in that time, there is no rule to adopt. To replay your own recording, use `robot-blackbox replay-bag` ([docs/RESULTS.md](RESULTS.md)). Capture from a laptop is described in [docs/QUICKSTART_REMOTE.md](QUICKSTART_REMOTE.md).

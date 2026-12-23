@@ -22,8 +22,8 @@ MAXIMUM_CLAIM = (
 )
 
 
-# The README states the same scope in plain words. Every limit is pinned.
-README_SCOPE = (
+# The boundary document states the same scope in plain words. Every limit is pinned.
+PLAIN_SCOPE = (
     "In a desktop ROS 2 test with selected cases, the guard admitted 6 of 6 "
     "healthy conditions and blocked 7 of 7 faulty ones.",
     "It checks that data arrives, not that it is correct, and it cannot tell "
@@ -31,7 +31,6 @@ README_SCOPE = (
     "The limits come from a single session, and it has never guarded a live "
     "robot.",
     "**Evidence status: stale.**",
-    "docs/TELEMETRY_RUNTIME_GUARD.md",
 )
 
 
@@ -39,13 +38,18 @@ def test_boundary_uses_the_bounded_maximum_claim():
     assert MAXIMUM_CLAIM in BOUNDARY.read_text(encoding="utf-8")
 
 
-def test_readme_states_the_guard_scope_and_every_limit():
+def test_boundary_states_the_guard_scope_and_every_limit():
+    boundary = BOUNDARY.read_text(encoding="utf-8")
+    for statement in PLAIN_SCOPE:
+        assert statement in boundary
+
+
+def test_readme_calls_the_guard_experimental_and_links_its_boundary():
     readme = README.read_text(encoding="utf-8")
-    for statement in README_SCOPE:
-        assert statement in readme
+    assert "[Runtime guard, experimental](docs/TELEMETRY_RUNTIME_GUARD.md)" in readme
 
 
-def test_readme_counts_match_the_report():
+def test_plain_scope_counts_match_the_report():
     report = " ".join(REPORT.read_text(encoding="utf-8").split())
     assert "6/6 selected valid conditions were admitted" in report
     assert "7/7 selected invalid conditions were blocked" in report

@@ -23,3 +23,10 @@ The full list, as in the README.
 - Capture is single-host: one daemon (or one observer) describes one host per bundle. The bundle format is forward-compatible with multi-host capture. A web dashboard is out of scope.
 - Real-robot evidence is offline replay of a recorded GO2 bag, run off to the side of the robot's stack rather than inside its control loop. Detector FPR and TPR are measured on a synthetic stream (see `docs/DETECTOR_CHARACTERISTICS.md`).
 - Likely-cause weights are hand-calibrated (`blackboxrs/incident/cause.py:76-84`). Confidence below 0.5 carries an explicit caveat in the report.
+
+## Limitations in brief
+
+- Real-robot evidence is offline replay of one GO2 recording. The recording is private; the 20 s example incident is included.
+- One daemon describes one host.
+- Detector false-alarm and detection rates are measured on synthetic events ([docs/DETECTOR_CHARACTERISTICS.md](DETECTOR_CHARACTERISTICS.md)).
+- Likely-cause weights are set by hand. A confidence below 0.5 carries a warning in the report.
