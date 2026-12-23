@@ -10,6 +10,7 @@ from pathlib import Path
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
+from rclpy.duration import Duration
 from rclpy.qos import (
     DurabilityPolicy,
     HistoryPolicy,
@@ -25,24 +26,23 @@ def main() -> int:
     parser.add_argument("--duration-sec", type=float, default=30.0)
     parser.add_argument("--startup-delay-sec", type=float, default=0.0)
     parser.add_argument("--silent-after-sec", type=float, default=None)
+    # Handshakes through files, so that several processes can agree on an order.
+    # Options that name files to wait for can be repeated; all must exist.
     parser.add_argument(
-        "--silent-when-exists",
+        "--matched-marker",
         type=Path,
         default=None,
-        help="Go silent for good once this file exists.",
+        help="Create this file once the guard's subscription is matched.",
     )
     parser.add_argument(
-        "--silent-after-guard-sec",
-        type=float,
+        "--received-marker",
+        type=Path,
         default=None,
-        help="Go silent this long after the guard's subscription is discovered.",
+        help="Create this file once the guard has acknowledged a message.",
     )
-    parser.add_argument(
-        "--exit-after-guard-sec",
-        type=float,
-        default=None,
-        help="Exit this long after the guard's subscription is discovered.",
-    )
+    parser.add_argument("--publish-when-exists", type=Path, action="append", default=[])
+    parser.add_argument("--silent-when-exists", type=Path, action="append", default=[])
+    parser.add_argument("--exit-when-exists", type=Path, action="append", default=[])
     parser.add_argument("--pause-at-sec", type=float, default=None)
     parser.add_argument("--pause-duration-sec", type=float, default=0.0)
     parser.add_argument("--freeze-after-sec", type=float, default=None)
@@ -83,12 +83,13 @@ def main() -> int:
     next_publish = started + args.startup_delay_sec
     sent = 0
     frozen_stamp = None
-    marker_seen = False
-    guard_seen_at = None
-    watch_guard = (
-        args.silent_after_guard_sec is not None
-        or args.exit_after_guard_sec is not None
-    )
+    guard_matched = False
+    received = False
+    silenced = False
+
+    def all_exist(paths: list[Path]) -> bool:
+        return bool(paths) and all(path.exists() for path in paths)
+
     try:
         while rclpy.ok() and time.monotonic() - started < args.duration_sec:
             now = time.monotonic()
@@ -96,19 +97,30 @@ def main() -> int:
             if now < next_publish:
                 continue
             elapsed = now - started
-            if watch_guard and guard_seen_at is None and any(
-                info.node_name == "blackbox_telemetry_guard"
-                for info in node.get_subscriptions_info_by_topic(args.topic)
-            ):
-                guard_seen_at = now
-            since_guard = now - guard_seen_at if guard_seen_at is not None else -1.0
+            if (args.matched_marker or args.received_marker) and not guard_matched:
+                guard_matched = publisher.get_subscription_count() > 0 and any(
+                    info.node_name == "blackbox_telemetry_guard"
+                    for info in node.get_subscriptions_info_by_topic(args.topic)
+                )
+                if guard_matched:
+                    matched_at_message = sent
+                    if args.matched_marker is not None:
+                        args.matched_marker.touch()
             if (
-                args.exit_after_guard_sec is not None
-                and since_guard >= args.exit_after_guard_sec
+                args.received_marker is not None
+                and not received
+                and guard_matched
+                and sent > matched_at_message
+                and publisher.wait_for_all_acked(Duration(seconds=0))
             ):
+                received = True
+                args.received_marker.touch()
+            if all_exist(args.exit_when_exists):
                 break
-            if args.silent_when_exists is not None and not marker_seen:
-                marker_seen = args.silent_when_exists.exists()
+            silenced = silenced or all_exist(args.silent_when_exists)
+            holding = bool(args.publish_when_exists) and not all_exist(
+                args.publish_when_exists
+            )
             paused = (
                 args.pause_at_sec is not None
                 and args.pause_at_sec
@@ -116,14 +128,11 @@ def main() -> int:
                 < args.pause_at_sec + args.pause_duration_sec
             )
             silent = (
-                marker_seen
+                silenced
+                or holding
                 or (
                     args.silent_after_sec is not None
                     and elapsed >= args.silent_after_sec
-                )
-                or (
-                    args.silent_after_guard_sec is not None
-                    and since_guard >= args.silent_after_guard_sec
                 )
             )
             capped = args.max_messages is not None and sent >= args.max_messages

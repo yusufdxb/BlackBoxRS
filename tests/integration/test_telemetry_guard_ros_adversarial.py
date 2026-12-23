@@ -62,10 +62,11 @@ def telemetry_provenance(
 def recorded_freshness(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> TelemetryProvenanceFixture:
-    """The recorded 0.15 s freshness limit, for cases that test it."""
+    """The recorded 0.15 s freshness limit, without its 15 Hz minimum rate."""
     fixture = build_telemetry_provenance_fixture(
         tmp_path_factory.mktemp("telemetry_ros_freshness"),
         startup_delay_sec=PATIENT_STARTUP_DELAY_SEC,
+        median_rate_hz=TOLERANT_MEDIAN_RATE_HZ,
     )
     assert fixture.contract.stale_timeout_sec == 0.15
     return fixture
@@ -98,8 +99,7 @@ def _start_pose_publisher(
     *,
     topic: str = TOPIC,
     startup_delay_sec: float = 0.0,
-    silent_after_guard_sec: float | None = None,
-    exit_after_guard_sec: float | None = None,
+    handshake: Sequence[str] = (),
     best_effort: bool = False,
     depth: int = 1,
     transient_local: bool = False,
@@ -118,10 +118,7 @@ def _start_pose_publisher(
         "--depth",
         str(depth),
     ]
-    if silent_after_guard_sec is not None:
-        command.extend(["--silent-after-guard-sec", str(silent_after_guard_sec)])
-    if exit_after_guard_sec is not None:
-        command.extend(["--exit-after-guard-sec", str(exit_after_guard_sec)])
+    command.extend(handshake)
     if best_effort:
         command.append("--best-effort")
     if transient_local:
@@ -626,10 +623,22 @@ def test_one_healthy_and_one_stale_publisher_passes_on_aggregate_traffic(
     publishers: list[subprocess.Popen[str]],
 ) -> None:
     """Aggregate health passes without claiming the stale producer is healthy."""
-    healthy = _start_pose_publisher(publishers, ros_env)
+    healthy_received = tmp_path / "healthy-received"
+    stale_received = tmp_path / "stale-received"
+    healthy = _start_pose_publisher(
+        publishers, ros_env, handshake=("--received-marker", str(healthy_received))
+    )
+    # Goes silent once the guard has messages from both.
+    stale = _start_pose_publisher(
+        publishers,
+        ros_env,
+        handshake=(
+            *("--received-marker", str(stale_received)),
+            *("--silent-when-exists", str(healthy_received)),
+            *("--silent-when-exists", str(stale_received)),
+        ),
+    )
     _await_publisher_start(healthy, ros_env)
-    # Goes silent early in the guard's two-second qualification.
-    stale = _start_pose_publisher(publishers, ros_env, silent_after_guard_sec=0.5)
     assert stale.poll() is None
 
     outcome = _run_guard(tmp_path, telemetry_provenance, ros_env)
@@ -639,23 +648,45 @@ def test_one_healthy_and_one_stale_publisher_passes_on_aggregate_traffic(
     assert outcome.result["status"] == "passed"
     assert outcome.result["publisher_semantics"] == "aggregate_topic"
     assert outcome.result["structural"]["publisher_count"] == 2
+    assert healthy_received.exists() and stale_received.exists()
     assert outcome.dependent_marker.exists()
 
 
 def test_all_publishers_stale_blocks_aggregate_topic(
     tmp_path: Path,
-    telemetry_provenance: TelemetryProvenanceFixture,
+    recorded_freshness: TelemetryProvenanceFixture,
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
 ) -> None:
-    first = _start_pose_publisher(publishers, ros_env, silent_after_guard_sec=0.5)
-    second = _start_pose_publisher(publishers, ros_env, silent_after_guard_sec=0.5)
-    _await_publisher_start(first, ros_env)
-    assert second.poll() is None
+    # Both hold back until the guard is matched with both, then publish until it
+    # has received from both. Its two-second qualification starts with the first
+    # message, so both are silent long before it can end.
+    names = ("first", "second")
+    for name in names:
+        _start_pose_publisher(
+            publishers,
+            ros_env,
+            handshake=[
+                *("--matched-marker", str(tmp_path / f"{name}-matched")),
+                *("--received-marker", str(tmp_path / f"{name}-received")),
+                *(
+                    argument
+                    for other in names
+                    for argument in (
+                        "--publish-when-exists",
+                        str(tmp_path / f"{other}-matched"),
+                        "--silent-when-exists",
+                        str(tmp_path / f"{other}-received"),
+                    )
+                ),
+            ],
+        )
 
     result = _assert_blocked_without_dependent(
-        _run_guard(tmp_path, telemetry_provenance, ros_env)
+        _run_guard(tmp_path, recorded_freshness, ros_env)
     )
+    assert all((tmp_path / f"{name}-received").exists() for name in names)
+    assert all(publisher.poll() is None for publisher in publishers)
 
     assert result["reason"] in {"stale", "frozen_timestamp"}
     assert result["publisher_semantics"] == "aggregate_topic"
@@ -668,10 +699,22 @@ def test_one_publisher_disappears_but_aggregate_traffic_remains_healthy(
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
 ) -> None:
-    healthy = _start_pose_publisher(publishers, ros_env)
+    healthy_received = tmp_path / "healthy-received"
+    leaving_received = tmp_path / "leaving-received"
+    healthy = _start_pose_publisher(
+        publishers, ros_env, handshake=("--received-marker", str(healthy_received))
+    )
+    # Leaves the graph once the guard has messages from both.
+    disappearing = _start_pose_publisher(
+        publishers,
+        ros_env,
+        handshake=(
+            *("--received-marker", str(leaving_received)),
+            *("--exit-when-exists", str(healthy_received)),
+            *("--exit-when-exists", str(leaving_received)),
+        ),
+    )
     _await_publisher_start(healthy, ros_env)
-    # Leaves the graph early in the guard's two-second qualification.
-    disappearing = _start_pose_publisher(publishers, ros_env, exit_after_guard_sec=0.5)
 
     outcome = _run_guard(tmp_path, telemetry_provenance, ros_env)
 
@@ -889,6 +932,7 @@ def test_no_monitor_duration_waits_for_natural_exit(
 )
 def test_runtime_failure_boundary_uses_supervision_deadline(
     tmp_path: Path,
+    telemetry_provenance: TelemetryProvenanceFixture,
     recorded_freshness: TelemetryProvenanceFixture,
     ros_env: dict[str, str],
     publishers: list[subprocess.Popen[str]],
@@ -907,7 +951,9 @@ def test_runtime_failure_boundary_uses_supervision_deadline(
 
     outcome = _run_guard(
         tmp_path,
-        recorded_freshness,
+        # Passing needs the short limit, or a late deadline would go unnoticed.
+        # Blocking needs a stream that qualifies first, on a loaded machine too.
+        recorded_freshness if expected_status == "passed" else telemetry_provenance,
         ros_env,
         monitor_duration_sec=monitor_duration_sec,
     )
