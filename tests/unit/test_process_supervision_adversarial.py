@@ -147,10 +147,22 @@ wrapper = subprocess.Popen(
     start_new_session=True,
     env=child_env,
 )
-state_path.write_text(
+# Rename into place: the test reads this file as soon as it exists.
+partial_state_path = state_path.with_suffix(".partial")
+partial_state_path.write_text(
     json.dumps({"guard_pid": parent_pid, "wrapper_pid": wrapper.pid}),
     encoding="utf-8",
 )
+partial_state_path.replace(state_path)
+
+def wait_for_dependent_record():
+    # Fail only after the dependent really runs, however slowly it starts.
+    records = Path(command[-1])
+    deadline = time.monotonic() + 30
+    while not (records.exists() and records.stat().st_size):
+        if time.monotonic() > deadline:
+            raise SystemExit("the dependent never started")
+        time.sleep(0.02)
 
 if mode == "wait":
     wrapper_code = wrapper.wait()
@@ -176,10 +188,10 @@ if mode == "delayed_result":
     )
     raise SystemExit(0)
 if mode == "exception":
-    time.sleep(0.2)
+    wait_for_dependent_record()
     raise RuntimeError("simulated guard exception after dependent launch")
 if mode == "result_write_failure":
-    time.sleep(0.2)
+    wait_for_dependent_record()
     result_path.mkdir()
     result_path.write_text("cannot replace a directory", encoding="utf-8")
 if mode == "hold":

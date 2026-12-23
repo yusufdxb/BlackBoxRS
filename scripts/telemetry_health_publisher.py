@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from pathlib import Path
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
+from rclpy.duration import Duration
 from rclpy.qos import (
     DurabilityPolicy,
     HistoryPolicy,
@@ -24,6 +26,23 @@ def main() -> int:
     parser.add_argument("--duration-sec", type=float, default=30.0)
     parser.add_argument("--startup-delay-sec", type=float, default=0.0)
     parser.add_argument("--silent-after-sec", type=float, default=None)
+    # Handshakes through files, so that several processes can agree on an order.
+    # Options that name files to wait for can be repeated; all must exist.
+    parser.add_argument(
+        "--matched-marker",
+        type=Path,
+        default=None,
+        help="Create this file once the guard's subscription is matched.",
+    )
+    parser.add_argument(
+        "--received-marker",
+        type=Path,
+        default=None,
+        help="Create this file once the guard has acknowledged a message.",
+    )
+    parser.add_argument("--publish-when-exists", type=Path, action="append", default=[])
+    parser.add_argument("--silent-when-exists", type=Path, action="append", default=[])
+    parser.add_argument("--exit-when-exists", type=Path, action="append", default=[])
     parser.add_argument("--pause-at-sec", type=float, default=None)
     parser.add_argument("--pause-duration-sec", type=float, default=0.0)
     parser.add_argument("--freeze-after-sec", type=float, default=None)
@@ -58,10 +77,19 @@ def main() -> int:
     rclpy.init()
     node = rclpy.create_node("telemetry_health_test_publisher")
     publisher = node.create_publisher(PoseStamped, args.topic, qos)
+    # Tells a waiting parent that imports and DDS setup are behind us.
+    print("ready", flush=True)
     started = time.monotonic()
     next_publish = started + args.startup_delay_sec
     sent = 0
     frozen_stamp = None
+    guard_matched = False
+    received = False
+    silenced = False
+
+    def all_exist(paths: list[Path]) -> bool:
+        return bool(paths) and all(path.exists() for path in paths)
+
     try:
         while rclpy.ok() and time.monotonic() - started < args.duration_sec:
             now = time.monotonic()
@@ -69,6 +97,30 @@ def main() -> int:
             if now < next_publish:
                 continue
             elapsed = now - started
+            if (args.matched_marker or args.received_marker) and not guard_matched:
+                guard_matched = publisher.get_subscription_count() > 0 and any(
+                    info.node_name == "blackbox_telemetry_guard"
+                    for info in node.get_subscriptions_info_by_topic(args.topic)
+                )
+                if guard_matched:
+                    matched_at_message = sent
+                    if args.matched_marker is not None:
+                        args.matched_marker.touch()
+            if (
+                args.received_marker is not None
+                and not received
+                and guard_matched
+                and sent > matched_at_message
+                and publisher.wait_for_all_acked(Duration(seconds=0))
+            ):
+                received = True
+                args.received_marker.touch()
+            if all_exist(args.exit_when_exists):
+                break
+            silenced = silenced or all_exist(args.silent_when_exists)
+            holding = bool(args.publish_when_exists) and not all_exist(
+                args.publish_when_exists
+            )
             paused = (
                 args.pause_at_sec is not None
                 and args.pause_at_sec
@@ -76,8 +128,12 @@ def main() -> int:
                 < args.pause_at_sec + args.pause_duration_sec
             )
             silent = (
-                args.silent_after_sec is not None
-                and elapsed >= args.silent_after_sec
+                silenced
+                or holding
+                or (
+                    args.silent_after_sec is not None
+                    and elapsed >= args.silent_after_sec
+                )
             )
             capped = args.max_messages is not None and sent >= args.max_messages
             if not paused and not silent and not capped:

@@ -81,6 +81,47 @@ Runtime adoption and enforcement separate three properties:
 The trusted fingerprint is a local pin. There is no signature identity model,
 certificate chain, or cryptographic-authenticity claim.
 
+## Startup limit
+
+The startup grace is derived from the recorded session: 0.5 seconds for the GO2
+contract. The clock starts before the guard creates its own ROS node, so node
+setup and DDS discovery both use up that time. If they take longer, the guard
+blocks a healthy stream. The reason is then `no_publisher`, although a publisher
+exists, or `startup_timeout` if it was discovered but its first message was late.
+The guard cannot tell "not discovered yet" from "not there". This fails closed: the
+dependent is never started. Treat `no_publisher` right after launch as a reason
+to check the graph, not as proof that the publisher is missing.
+
+The freshness limit applies from the first message. Right after discovery DDS can
+deliver a few held-back messages at once and then pause again, although the
+publisher never stopped. If that pause exceeds the stale timeout (0.15 seconds
+for the GO2 contract), the guard reports `stale` for a healthy stream. Seen on a
+loaded machine with a reliable publisher of queue depth 10: 8 of 50 launches in
+one series and 4 of 50 in another, against 0 of 100 with depth 1. Without load
+it was 0 of 25 for each.
+
+The measured rate is the rate at which the guard receives messages, not the rate
+at which they are sent. The guard's queue holds one message, as in the recorded
+contract. If the guard gets too little CPU time to read each message before the
+next one arrives, the older one can be lost, and the rate looks lower than it is.
+In the worst of 48 instrumented launches on a machine short of CPU, 20 messages
+per second were sent and 16.5 received. It can be much worse: in another run
+under load the guard measured 4.5 Hz from a publisher set to 20 Hz. That run did
+not record what was really sent, and it is unexplained. The GO2 contract blocks
+below 15, so a machine under heavy load can make the guard report `below_rate`
+for a healthy stream.
+
+`stale` and `below_rate` are not only launch refusals. They apply during
+supervision too, so a false one stops a dependent that is already running. Plan
+for that stop if stopping the dependent has consequences of its own.
+
+The ROS tests and the public demo use a contract with a 15 second grace, which
+makes their verdicts much less dependent on discovery speed. It is no guarantee:
+under heavy load, two simultaneous runs reported `no_publisher` even after 15
+seconds. That was not reproduced and is unexplained. ROS tests that are not about
+freshness also use a longer stale timeout. Separate tests cover the 0.5 second
+grace and the 0.15 second freshness limit.
+
 ## Timing boundary
 
 Qualification time and supervision time are independent. Each invocation first
